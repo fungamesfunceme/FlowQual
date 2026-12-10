@@ -58,8 +58,8 @@ if (!dir.exists(project_library) &&
 # cientificos carregados por ele.
 required_packages <- c(
   "base64enc", "data.table", "dplyr", "DT", "fs", "GA", "gdata",
-  "ggplot2", "httr", "hydroTSM", "jsonlite", "later", "lhs", "lubridate", "openxlsx", "optimx",
-  "plotly", "png", "readr", "readxl", "shiny", "shinyFiles",
+  "ggplot2", "httr", "hydroTSM", "jsonlite", "lhs", "lubridate", "openxlsx", "optimx",
+  "patchwork", "plotly", "png", "purrr", "readr", "readxl", "shiny", "shinyFiles",
   "shinyjs", "stringr", "tibble", "tidyr", "zip"
 )
 

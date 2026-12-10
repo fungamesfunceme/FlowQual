@@ -98,6 +98,7 @@ criar_contexto_simulacao <- function(
       algas = .valor_contexto(dados_sim, "ALG1")
     ),
     observados = list(
+      jday = dados_simulacao$jday_obs,
       cota = dados_simulacao$cota_obs,
       temperatura = dados_simulacao$temp_obs,
       evaporacao = dados_simulacao$evap_obs,
@@ -148,6 +149,26 @@ criar_contexto_janela <- function(contexto, indice, carregar_dados) {
   dados_sim$ELWS <- monitoramento$Cota[indice]
   dados_sim$TEMP <- monitoramento$`TempAgua(C)`[indice]
 
+  # Tipo 3: PO4, DO e ALG1 iniciais da janela vêm da campanha que a inicia
+  # (fósforo = coluna 8 da planilha, a mesma das métricas; ALG1 = clorofila
+  # observada x ACHLA do .npt). Sem valor válido na campanha, mantém o valor
+  # informado na tela.
+  if (identical(as.character(dados_sim$tipo), "3")) {
+    valido <- function(v) length(v) == 1L && is.finite(v) && v >= 0
+    po4 <- monitoramento$PO4_obs[indice]
+    od <- monitoramento$DO_obs[indice]
+    chla <- monitoramento$CHLA_obs[indice]
+    if (valido(po4)) dados_sim$PO4 <- po4
+    if (valido(od)) dados_sim$DO <- od
+    if (valido(chla)) {
+      achla <- tryCatch(
+        ler_achla(readLines(contexto$caminhos$controle, warn = FALSE)),
+        error = function(e) NA_real_
+      )
+      if (is.finite(achla)) dados_sim$ALG1 <- chla * achla
+    }
+  }
+
   dados_simulacao <- carregar_dados(
     contexto$caminhos$diretorio,
     dados_sim
@@ -191,6 +212,9 @@ preparar_entrada_simulacao <- function(
     dados_simulacao$PO4 <- contexto$condicoes_iniciais$fosfato
     dados_simulacao$DO <- contexto$condicoes_iniciais$oxigenio
     dados_simulacao$ALG1 <- contexto$condicoes_iniciais$algas
+    if (!is.null(contexto$observados$jday)) {
+      dados_simulacao$jday_obs <- contexto$observados$jday
+    }
     dados_simulacao$cota_obs <- contexto$observados$cota
     dados_simulacao$temp_obs <- contexto$observados$temperatura
     dados_simulacao$evap_obs <- contexto$observados$evaporacao

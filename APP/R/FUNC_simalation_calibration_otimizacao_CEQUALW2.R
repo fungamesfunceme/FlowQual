@@ -4,6 +4,113 @@ library(readxl)
 library(ggplot2)
 
 
+# ------------------------------------------------------------------
+# Conversão das saídas do SWAT (aba SWAT)
+# ------------------------------------------------------------------
+# Concentração diária (g/m3 = mg/L) a partir da carga diária do SWAT e da
+# vazão (m3/s): massa * fator / (vazão * 86400). Com vazão zero ou ausente a
+# conta daria NaN/Inf; nesses dias repete a última concentração válida do
+# mesmo braço (0 se ainda não houver nenhuma). A carga desses dias é zero de
+# qualquer forma, pois a vazão é zero.
+concentracao_swat <- function(massa, vazao_cms, fator, grupo = NULL) {
+  conc <- rep(NA_real_, length(massa))
+  ok <- is.finite(vazao_cms) & vazao_cms > 0 & is.finite(massa)
+  conc[ok] <- massa[ok] * fator / (vazao_cms[ok] * 86400)
+  preencher <- function(x) {
+    ultimo <- 0
+    for (i in seq_along(x)) {
+      if (is.finite(x[i])) ultimo <- x[i] else x[i] <- ultimo
+    }
+    x
+  }
+  if (is.null(grupo)) preencher(conc) else stats::ave(conc, grupo, FUN = preencher)
+}
+
+# Formata valores para os campos de 8 colunas dos arquivos .prn do W2, com
+# o máximo de casas decimais (até 5) que couber em 7 caracteres. Substitui o
+# antigo signif(x, 2), que deixava só 2 algarismos significativos.
+formatar_valor_8 <- function(x) {
+  x <- as.numeric(x)
+  x[!is.finite(x)] <- 0
+  inteiros <- nchar(format(trunc(abs(x)), scientific = FALSE, trim = TRUE))
+  casas <- pmax(0L, pmin(5L, 6L - inteiros - as.integer(x < 0)))
+  sprintf("%.*f", as.integer(casas), x)
+}
+
+# Substitui, nas linhas indicadas, todos os valores de dados por `valor`
+# (já formatado com 8 caracteres). As colunas 1-8 (rótulo, JDAY ou brancos)
+# são mantidas; a quantidade de valores de cada linha é preservada.
+substituir_campos_8 <- function(linhas, indices, valor) {
+  for (j in indices) {
+    if (j > length(linhas) || !nzchar(trimws(linhas[j]))) next
+    rotulo <- formatC(substr(linhas[j], 1L, 8L), width = -8)
+    resto <- trimws(substr(linhas[j], 9L, nchar(linhas[j])))
+    if (!nzchar(resto)) next
+    n <- length(strsplit(resto, "\\s+")[[1]])
+    linhas[j] <- sub("\\s+$", "", paste0(rotulo, strrep(valor, n)))
+  }
+  linhas
+}
+
+# Confere, antes de preparar a simulação, os cartões do arquivo de controle
+# que o app altera. Sem isso, a falta de um cartão gerava erros confusos ou,
+# no caso de PO4/DO/ALG1 no CST ICON, a condição inicial não era gravada.
+validar_cartoes_controle <- function(controle, dir, tipo, arquivo_controle = "") {
+  problemas <- character()
+  tem <- function(regex) length(grep(regex, controle)) > 0L
+
+  for (cartao in c("^TIME CON", "^INIT CND", "^TSR SEG", "^CST ICON", "^CST PRIN")) {
+    if (!tem(cartao)) problemas <- c(problemas, paste("cartão", sub("^\\^", "", cartao), "ausente"))
+  }
+
+  if (!tem("BTH FILE")) {
+    problemas <- c(problemas, "cartão BTH FILE ausente")
+  } else {
+    bth <- localiza_arquivo(controle, "BTH FILE")
+    if (is.na(bth) || !file.exists(file.path(dir, bth))) {
+      problemas <- c(problemas, paste0("arquivo de batimetria do BTH FILE não encontrado na pasta: '", bth, "'"))
+    }
+  }
+
+  ini <- grep("^CST ICON", controle)[1]
+  fim <- grep("^CST PRIN", controle)[1]
+  if (!is.na(ini) && !is.na(fim) && fim > ini + 1L) {
+    trecho <- controle[(ini + 1L):(fim - 1L)]
+    for (cst in c("PO4", "DO", "ALG1")) {
+      if (!length(grep(paste0("^", cst, "\\s"), trecho))) {
+        problemas <- c(problemas, paste("linha", cst, "ausente no cartão CST ICON"))
+      }
+    }
+  } else if (!is.na(ini) && !is.na(fim)) {
+    problemas <- c(problemas, "cartão CST ICON vazio ou fora de ordem")
+  }
+
+  if (as.character(tipo) %in% c("1", "2")) {
+    if (!tem("^HEAT EXCH")) problemas <- c(problemas, "cartão HEAT EXCH ausente")
+    if (!tem("^CST COMP")) problemas <- c(problemas, "cartão CST COMP ausente")
+    if (!file.exists(file.path(dir, "wscR.prn"))) {
+      problemas <- c(problemas, "arquivo wscR.prn (modelo do WSC) não encontrado na pasta")
+    }
+    if (as.character(tipo) == "2" && !tem("EX COEF")) {
+      problemas <- c(problemas, "cartão EX COEF ausente")
+    }
+  }
+  if (as.character(tipo) == "3") {
+    for (cartao in c("^CST COMP", "ALGAL RATE", "S DEMAND", "REAERATION")) {
+      if (!tem(cartao)) problemas <- c(problemas, paste("cartão", sub("^\\^", "", cartao), "ausente"))
+    }
+  }
+
+  if (length(problemas)) {
+    stop(
+      "Arquivo de controle incompleto", if (nzchar(arquivo_controle)) paste0(" (", basename(arquivo_controle), ")"),
+      ":\n- ", paste(problemas, collapse = "\n- "),
+      call. = FALSE
+    )
+  }
+  invisible(TRUE)
+}
+
 preparar_arquivos_cequal <- function(
     diretorio_cequal = NULL,
     dados_simulacao = NULL,
@@ -60,7 +167,10 @@ preparar_arquivos_cequal <- function(
   
 
   
- parametros=as.numeric(sprintf("%5.2f", parametros))
+ # Todos os parâmetros chegam aqui na escala real (simulação e otimização).
+ # Antes eram arredondados para 2 casas, o que zeraria valores reais pequenos
+ # como AHSP = 0,003. Cada valor é formatado no momento da gravação.
+ parametros <- round(parametros, 6)
 
 ###FAER VERIFICACAO DE ACORDO COM O TIPO
   
@@ -69,6 +179,7 @@ preparar_arquivos_cequal <- function(
     arquivo_controle <- file.path(dir, "w2_conR.npt")
   }
   controle <- ler_linhas_seguro(arquivo_controle, warn = FALSE, descricao = "arquivo de controle")
+  validar_cartoes_controle(controle, dir, tipo, arquivo_controle)
   dir.create(paste0(dir, "/Resultados_tipo", tipo), showWarnings = FALSE, recursive = TRUE)
   
 
@@ -163,12 +274,26 @@ preparar_arquivos_cequal <- function(
   
   
 #  writeLines(controle, file.path(diretorio_cequal,"w2_con.npt"), sep = "\n")
-  idx_grid <- grep("^TRIB SEG", controle)
-  # === Atualizar ITSR (usa seg) ===
-  if (length(idx_grid) > 0 && (idx_grid + 1) <= length(controle)) {
-    linha_grid <- unlist(strsplit(trimws(controle[idx_grid + 1]), "\\s+"))
-    linha_grid[2] <- sprintf("%d", as.numeric(seg))  ###modifciar aqui caso tenha mais de um segmento para ser analisado
-    controle[idx_grid + 1] <- paste(sprintf("%8s", linha_grid), collapse = "")
+  # === Atualizar ITSR (segmento da série temporal de saída) ===
+  # O ITSR fica no cartão TSR SEG. O cartão TRIB SEG (segmento de entrada dos
+  # tributários) não deve ser alterado aqui.
+  # Somente o primeiro ITSR é substituído; os demais (se NITSR > 1) são mantidos.
+  idx_tsr_seg <- grep("^TSR SEG", controle)
+  if (length(idx_tsr_seg) > 0 && (idx_tsr_seg[1] + 1) <= length(controle)) {
+    linha_tsr <- idx_tsr_seg[1] + 1
+    valores_tsr <- strsplit(trimws(controle[linha_tsr]), "\\s+")[[1]]
+    valores_tsr <- valores_tsr[nzchar(valores_tsr)]
+    if (length(valores_tsr) == 0L) {
+      valores_tsr <- sprintf("%d", as.integer(seg))
+    } else {
+      valores_tsr[1] <- sprintf("%d", as.integer(seg))
+    }
+    controle[linha_tsr] <- paste0(
+      strrep(" ", 8),
+      paste(sprintf("%8s", valores_tsr), collapse = "")
+    )
+  } else {
+    warning("Cartão TSR SEG não encontrado; o ITSR não foi atualizado.")
   }
 
 
@@ -235,8 +360,10 @@ preparar_arquivos_cequal <- function(
       p1=sprintf("%-9s", "WB 1")
       
       p2=sapply(elements, pad_to_8)
-      p2[3]=sprintf("%-8s", parametros[9])
-      p2[6]=sprintf("%-8s", parametros[10])
+      # EXH2O chega aqui na escala real (m-1). Na otimização ele é buscado
+      # multiplicado por 100 e convertido em converter_parametros_otimizacao().
+      p2[3]=sprintf("%-8s", round(parametros[9], 4))
+      p2[6]=sprintf("%-8s", round(parametros[10], 4))
       
       p2=paste(p2[3:8], collapse = "")
       
@@ -253,15 +380,16 @@ preparar_arquivos_cequal <- function(
     
     ## Arquivo WSC
     wsc <- ler_linhas_seguro(file.path(dir, "wscR.prn"), descricao = "arquivo WSC")
-    linha=strsplit(wsc[4], " ")
-    linha_u=as.numeric(unique(unlist(linha)))
-    wsc_arquivo=linha_u[length(linha_u)]
-    
-    for (j in 1:length(wsc)) {
-      
-      if(parametros[4]>1) { parametros[4]=parametros[4]/10}
-      wsc[j]=gsub(wsc_arquivo, sprintf("%02.2f",parametros[4]), wsc[j])
-    }
+    # WSC sempre na escala real (o valor recebido é gravado como está).
+    # Na otimização, a conversão da escala de busca é feita antes, em
+    # converter_parametros_otimizacao(). As linhas de dados (a partir da 4ª)
+    # são reescritas campo a campo: colunas 1-8 (JDAY ou brancos) mantidas e
+    # cada valor de segmento substituído, em campos de 8 colunas alinhados à
+    # esquerda, como no wscR.prn.
+    wsc <- substituir_campos_8(
+      wsc, seq.int(4L, length(wsc)),
+      formatC(sprintf("%.2f", parametros[4]), width = -8)
+    )
     gravar_linhas_seguro(wsc, file.path(diretorio_cequal, "wsc.prn"), sep = "\n")
   
   
@@ -338,14 +466,16 @@ preparar_arquivos_cequal <- function(
     #controle <- readLines(controle_file)
     linha_ALGALRATE <- grep("ALGAL RATE", controle)
     p1 <- "ALG1"
-    AG <- sprintf("%04.5f", as.numeric(parametros[1]/10)) #Algal growth, Kag (1/day)
-    AR <- sprintf("%04.5f", as.numeric(parametros[2]/10)) #Algal respiration, Kar (1/day)
-    AE <- sprintf("%04.5f", as.numeric(parametros[3]/10)) #Algal excretion, Kae (1/day)
-    AM <- sprintf("%04.5f", as.numeric(parametros[4]/10)) #Algal mortality, Kam (1/day)
-    AS <- sprintf("%04.5f", as.numeric(parametros[5]/10)) #Algal settling, ωa (m/day)
-    AHSP <- sprintf("%04.5f", as.numeric(parametros[6]/100)) #Algal half-saturation for phosphorus limited growth (mg/L)
+    # Parâmetros na escala real. Na otimização, a conversão das escalas de
+    # busca (×10 e ×100) é feita em converter_parametros_otimizacao().
+    AG <- sprintf("%04.5f", as.numeric(parametros[1])) #Algal growth, Kag (1/day)
+    AR <- sprintf("%04.5f", as.numeric(parametros[2])) #Algal respiration, Kar (1/day)
+    AE <- sprintf("%04.5f", as.numeric(parametros[3])) #Algal excretion, Kae (1/day)
+    AM <- sprintf("%04.5f", as.numeric(parametros[4])) #Algal mortality, Kam (1/day)
+    AS <- sprintf("%04.5f", as.numeric(parametros[5])) #Algal settling, ωa (m/day)
+    AHSP <- sprintf("%04.5f", as.numeric(parametros[6])) #Algal half-saturation for phosphorus limited growth (mg/L)
     ASAT <- sprintf("%04.5f", as.numeric(parametros[7])) #Light saturation intensity at maximum photosynthetic rate (W/m2)
-    SOD <- sprintf("%04.5f", as.numeric(parametros[8]/10)) # Sediment oxygen demand, SOD [g/(m2 day)]
+    SOD <- sprintf("%04.5f", as.numeric(parametros[8])) # Sediment oxygen demand, SOD [g/(m2 day)]
     # AHSN <- sprintf("%04.5f", as.numeric(parametros[7]))
     # AHSSI <- sprintf("%04.5f", as.numeric(parametros[8]))
     
@@ -371,21 +501,19 @@ preparar_arquivos_cequal <- function(
   
     controle[linha_ALGALRATE + 1] <- paste0(l, collapse = " ")
     
-    linha_SDEMAND <- grep("S DEMAND", controle)
-    linha_REAERATION <- grep("REAERATION", controle)
-    SOD_aux <- unique(unlist(strsplit(controle[linha_SDEMAND+1], " ")))[2]
-    
-    linhas_SOD<-(controle[(linha_SDEMAND+1):(linha_REAERATION-2)])
-    
-    
-    
-    # Substituir valores em wsc com os parâmetros
-    for (j in 1:length(linhas_SOD)) {
-      linhas_SOD[j] <- gsub(SOD_aux, format(SOD, width = 7, justify = "left"), linhas_SOD[j])
+    # SOD: todas as linhas do cartão S DEMAND até a primeira linha em branco,
+    # campo a campo (um valor por segmento, campos de 8 colunas).
+    linha_SDEMAND <- grep("S DEMAND", controle)[1]
+    fim_SOD <- linha_SDEMAND + 1L
+    while (fim_SOD <= length(controle) && nzchar(trimws(controle[fim_SOD]))) {
+      fim_SOD <- fim_SOD + 1L
     }
-    
-    
-    controle[(linha_SDEMAND+1):(linha_REAERATION-2)]<-linhas_SOD
+    if (fim_SOD > linha_SDEMAND + 1L) {
+      controle <- substituir_campos_8(
+        controle, seq.int(linha_SDEMAND + 1L, fim_SOD - 1L),
+        sprintf("%8.5f", as.numeric(parametros[8]))
+      )
+    }
     
     
     
@@ -401,17 +529,8 @@ preparar_arquivos_cequal <- function(
 
   
 # -----------------------------------------------------------------------------
-# Perfis verticais de temperatura (observado x PRF)
+# Perfis verticais de temperatura e OD (observado x SPR)
 # -----------------------------------------------------------------------------
-
-extrair_numeros_prf <- function(texto) {
-  encontrados <- stringr::str_extract_all(
-    texto,
-    "[-+]?(?:[0-9]*\\.?[0-9]+)(?:[Ee][-+]?[0-9]+)?"
-  )[[1]]
-  suppressWarnings(as.numeric(encontrados))
-}
-
 
 normalizar_utf8_prf <- function(texto) {
   convertido <- suppressWarnings(iconv(texto, from = "", to = "UTF-8", sub = ""))
@@ -426,165 +545,6 @@ normalizar_utf8_prf <- function(texto) {
   }
   convertido[is.na(convertido)] <- ""
   convertido
-}
-
-
-ler_prf_temperatura <- function(arquivo_prf) {
-  if (!file.exists(arquivo_prf)) {
-    stop("Arquivo prf.opt não encontrado: ", arquivo_prf, call. = FALSE)
-  }
-
-  linhas <- ler_linhas_seguro(
-    arquivo_prf,
-    warn = FALSE,
-    descricao = "arquivo de perfis PRF"
-  )
-  # Arquivos do CE-QUAL-W2 podem trazer símbolos como ° em Windows-1252.
-  # A análise usa somente marcadores ASCII, mas stringr exige texto UTF-8 válido.
-  linhas <- normalizar_utf8_prf(linhas)
-
-  linha_execucao <- grep("^Model run at", trimws(linhas), ignore.case = TRUE)[1]
-  if (is.na(linha_execucao) || linha_execucao >= length(linhas)) {
-    stop("Cabeçalho do prf.opt não reconhecido.", call. = FALSE)
-  }
-
-  linha_config <- linha_execucao + 1L
-  config <- extrair_numeros_prf(linhas[linha_config])
-  if (length(config) < 2L) {
-    stop("Configuração numérica do prf.opt não reconhecida.", call. = FALSE)
-  }
-
-  kmx <- as.integer(config[1])
-  n_segmentos_prf <- as.integer(config[2])
-  segmentos <- as.integer(extrair_numeros_prf(linhas[linha_config + 1L]))
-  segmentos <- segmentos[seq_len(min(length(segmentos), n_segmentos_prf))]
-
-  if (!length(segmentos)) {
-    stop("Nenhum segmento foi identificado no prf.opt.", call. = FALSE)
-  }
-
-  primeira_temp <- grep("^\\s*TEMP\\s+[-+]?\\d+\\s*$", linhas)[1]
-  if (is.na(primeira_temp)) {
-    stop("Nenhum bloco TEMP foi encontrado no prf.opt.", call. = FALSE)
-  }
-
-  numeros_cabecalho <- unlist(lapply(
-    linhas[seq.int(linha_config + 2L, primeira_temp - 1L)],
-    extrair_numeros_prf
-  ))
-  if (length(numeros_cabecalho) < kmx) {
-    stop("Alturas das camadas não foram identificadas no prf.opt.", call. = FALSE)
-  }
-  alturas_camadas <- tail(numeros_cabecalho, kmx)
-
-  meses <- c(
-    Jan = 1L, Feb = 2L, Mar = 3L, Apr = 4L, May = 5L, Jun = 6L,
-    Jul = 7L, Aug = 8L, Sep = 9L, Oct = 10L, Nov = 11L, Dec = 12L
-  )
-  padrao_data <- paste0(
-    "^\\s*([0-9]+(?:\\.[0-9]+)?)\\s+([A-Za-z]{3})\\s+",
-    "([0-9]{1,2}),\\s+([0-9]{4})\\s+([0-9]+)\\s+",
-    "([-+]?[0-9]*\\.?[0-9]+)\\s+([0-9]+)\\s*$"
-  )
-
-  resultado <- list()
-  data_atual <- NULL
-  jday_atual <- NA_real_
-  camada_superficie <- NA_integer_
-  desvio_superficie <- NA_real_
-  indice_temp <- 0L
-  i <- primeira_temp
-
-  while (i <= length(linhas)) {
-    casamento_data <- stringr::str_match(linhas[i], padrao_data)
-    if (!is.na(casamento_data[1, 1])) {
-      mes <- meses[[casamento_data[1, 3]]]
-      if (!is.null(mes)) {
-        data_atual <- as.Date(sprintf(
-          "%04d-%02d-%02d",
-          as.integer(casamento_data[1, 5]), mes,
-          as.integer(casamento_data[1, 4])
-        ))
-      }
-      jday_atual <- as.numeric(casamento_data[1, 2])
-      camada_superficie <- as.integer(casamento_data[1, 6])
-      desvio_superficie <- as.numeric(casamento_data[1, 7])
-      indice_temp <- 0L
-      i <- i + 1L
-      next
-    }
-
-    casamento_temp <- stringr::str_match(
-      linhas[i],
-      "^\\s*TEMP\\s+([-+]?\\d+)\\s*$"
-    )
-    if (!is.na(casamento_temp[1, 1])) {
-      numero_camadas <- as.integer(casamento_temp[1, 2])
-
-      # Os blocos anteriores à primeira data são condições iniciais. Contagens
-      # negativas representam perfil indisponível e não contêm valores úteis.
-      if (!is.null(data_atual)) {
-        indice_temp <- indice_temp + 1L
-      }
-      segmento_atual <- segmentos[((max(indice_temp, 1L) - 1L) %% length(segmentos)) + 1L]
-
-      if (!is.null(data_atual) && numero_camadas > 0L) {
-        valores <- numeric()
-        j <- i + 1L
-        while (j <= length(linhas) && length(valores) < numero_camadas) {
-          if (grepl(padrao_data, linhas[j]) ||
-              grepl("^\\s*[A-Za-z][A-Za-z0-9_]*\\s+[-+]?\\d+\\s*$", linhas[j])) {
-            break
-          }
-          valores <- c(valores, extrair_numeros_prf(linhas[j]))
-          j <- j + 1L
-        }
-
-        if (length(valores) >= numero_camadas &&
-            is.finite(camada_superficie) && camada_superficie >= 1L) {
-          valores <- valores[seq_len(numero_camadas)]
-          fim <- min(kmx, camada_superficie + numero_camadas - 1L)
-          dz <- alturas_camadas[camada_superficie:fim]
-          n_util <- min(length(dz), length(valores))
-          dz <- dz[seq_len(n_util)]
-          valores <- valores[seq_len(n_util)]
-
-          espessura_superficial <- dz[1] - desvio_superficie
-          profundidades <- numeric(n_util)
-          profundidades[1] <- espessura_superficial / 2
-          if (n_util > 1L) {
-            for (k in 2:n_util) {
-              espessuras_anteriores <- if (k > 2L) sum(dz[2:(k - 1L)]) else 0
-              profundidades[k] <- espessura_superficial +
-                espessuras_anteriores + dz[k] / 2
-            }
-          }
-
-          resultado[[length(resultado) + 1L]] <- tibble::tibble(
-            Date = data_atual,
-            JDAY = jday_atual,
-            Segmento = segmento_atual,
-            depth = profundidades,
-            value = valores
-          )
-        }
-        i <- max(i + 1L, j)
-        next
-      }
-    }
-    i <- i + 1L
-  }
-
-  if (!length(resultado)) {
-    stop(
-      "O prf.opt não contém blocos TEMP válidos com valores positivos de camadas.",
-      call. = FALSE
-    )
-  }
-
-  dplyr::bind_rows(resultado) |>
-    dplyr::filter(is.finite(depth), is.finite(value)) |>
-    dplyr::arrange(Date, Segmento, depth)
 }
 
 
@@ -1019,6 +979,36 @@ calcular_perfis_oxigenio <- function(dir, segmento, reserv_sigla, ano_simul,
 }
 
 
+# Salva os gráficos de perfil em páginas de até `por_pagina` perfis
+# (padrão 4 x 4). Uma figura única crescia 4 polegadas a cada 4 campanhas e
+# passava do limite de 50 polegadas do ggsave com mais de 48 campanhas.
+# Com uma página só, grava <arquivo_base>.png; com mais, _p01, _p02, ...
+salvar_perfis_paginados <- function(graficos, arquivo_base, descricao,
+                                    por_pagina = 16, ncol = 4) {
+  if (!length(graficos)) return(invisible(character(0)))
+  paginas <- split(graficos, ceiling(seq_along(graficos) / por_pagina))
+  arquivos <- character(length(paginas))
+  for (k in seq_along(paginas)) {
+    arquivo <- if (length(paginas) == 1L) {
+      paste0(arquivo_base, ".png")
+    } else {
+      sprintf("%s_p%02d.png", arquivo_base, k)
+    }
+    validar_arquivo_para_gravacao(arquivo, descricao)
+    n <- length(paginas[[k]])
+    ggplot2::ggsave(
+      filename = arquivo,
+      plot = patchwork::wrap_plots(paginas[[k]], ncol = ncol),
+      width = 16,
+      height = max(6, ceiling(n / ncol) * 4),
+      units = "in",
+      dpi = 300
+    )
+    arquivos[k] <- arquivo
+  }
+  invisible(arquivos)
+}
+
 plot_perf_temp <- function(df_paired, xlim_temp = NULL, ylim_depth = NULL) {
   if (is.null(xlim_temp)) {
     faixa <- range(c(df_paired$Temp_Medida, df_paired$Temp_Simulada), na.rm = TRUE)
@@ -1104,6 +1094,22 @@ plot_perf_od <- function(df_paired, xlim_od = NULL, ylim_depth = NULL) {
   plots
 }
 
+
+# Razão ACHLA (mg de alga / ug de clorofila-a) do ALG1 no cartão ALG STOI
+# do arquivo de controle (5º valor após o rótulo ALG1).
+ler_achla <- function(controle) {
+  idx <- grep("^ALG STOI", controle)
+  if (length(idx) == 0L) {
+    stop("Cartão ALG STOI não encontrado no arquivo de controle; ",
+         "não é possível converter ALG1 em clorofila-a.", call. = FALSE)
+  }
+  valores <- strsplit(trimws(controle[idx[1] + 1L]), "\\s+")[[1]]
+  achla <- suppressWarnings(as.numeric(valores[6]))
+  if (!is.finite(achla) || achla <= 0) {
+    stop("ACHLA inválido no cartão ALG STOI: '", valores[6], "'.", call. = FALSE)
+  }
+  achla
+}
 
 processar_resultados_cequal <- function(
     simul,
@@ -1193,35 +1199,84 @@ processar_resultados_cequal <- function(
   )
   
   
+  if (is.null(dados_flux) || nrow(dados_flux) == 0L) {
+    stop("O arquivo FLOWBAL.OPT está vazio; a simulação não produziu resultados.",
+         call. = FALSE)
+  }
+  if (nrow(dados) == 0L || !("JDAY" %in% names(dados))) {
+    stop("O arquivo TSR está vazio ou sem a coluna JDAY.", call. = FALSE)
+  }
+
   if (dim(dados_flux)[1] != 0){
 
-  dados_evap=dados_flux$volev
-  dados_evap_dia=NA
-  dados_evap_dia <- c(0, dados_evap[-length(dados_evap)]) - dados_evap
-  #dados_evap_dia=dados_evap_dia[-length(dados_evap_dia)]
-  dados[1,1]=julian_day_ini
-  discretizacao<- julian_day_ini %% 1
-  day=ifelse(dados[,1] %% 1 == discretizacao, 1, 0)
-  dados_aux=cbind(day, dados)
-  dados_modelo=dados[dados_aux[,1]==1,]
-  dados_modelo2=dados[dados_aux[,1]==0,]
-  
-  
-  
-  get_col <- function(df, col, default = NA_real_) {
-    if (col %in% names(df)) df[[col]] else rep(default, nrow(df))
+  # ------------------------------------------------------------------
+  # Alinhamento modelo x observado pelo JDAY
+  # ------------------------------------------------------------------
+  # Cada série do modelo é associada ao dia (JDAY inteiro) da planilha
+  # observada. Antes a comparação era feita pela posição das linhas.
+  jday_obs <- dados_simulacao$jday_obs
+  if (is.null(jday_obs) || length(jday_obs) != length(cota_obs)) {
+    jday_obs <- seq(floor(julian_day_ini), length.out = length(cota_obs))
   }
-  
-  jday          <- get_col(dados_modelo, "JDAY")
-  cota_model    <- get_col(dados_modelo, "ELWS")
-  temp_model    <- get_col(dados_modelo2, "T2")
-  temp_model2   <- get_col(dados_modelo,  "T2")
-  nitrito_model <- get_col(dados_modelo, "NO3")
-  chla_model    <- get_col(dados_modelo, "CHLA")
-  do_model      <- get_col(dados_modelo, "DO")
-  fosfato_model <- get_col(dados_modelo, "PO4") #/1000
-  
-  evap_model    <- dados_evap_dia / 10^6
+  jday_obs <- as.numeric(jday_obs)
+
+  jday_mod <- as.numeric(dados$JDAY)
+  frac_ini <- julian_day_ini %% 1
+  distancia_fracao <- function(jday, fracao) {
+    d <- abs((jday - fracao) %% 1)
+    pmin(d, 1 - d)
+  }
+  tolerancia <- 0.02  # aceita, p. ex., o primeiro registro em 1.004
+
+  # Saídas no mesmo horário do início da simulação (ex.: x.000) -> cota,
+  # fósforo, OD e clorofila. Saídas meio dia depois (ex.: x.500) ->
+  # temperatura, como no código original.
+  linhas_dia  <- distancia_fracao(jday_mod, frac_ini) <= tolerancia
+  linhas_meio <- distancia_fracao(jday_mod, frac_ini + 0.5) <= tolerancia
+  dia_mod  <- round(jday_mod - frac_ini)
+  dia_meio <- round(jday_mod - frac_ini - 0.5)
+
+  get_col <- function(df, col, default = NA_real_) {
+    if (col %in% names(df)) as.numeric(df[[col]]) else rep(default, nrow(df))
+  }
+
+  alinhar_modelo <- function(col, linhas, dias) {
+    valores <- get_col(dados, col)[linhas]
+    dias <- dias[linhas]
+    valores[match(jday_obs, dias)]
+  }
+
+  cota_model    <- alinhar_modelo("ELWS", linhas_dia, dia_mod)
+  if (any(linhas_meio)) {
+    temp_model  <- alinhar_modelo("T2", linhas_meio, dia_meio)
+  } else {
+    # TSR com frequência diária: não há registro de meio-dia
+    temp_model  <- alinhar_modelo("T2", linhas_dia, dia_mod)
+  }
+  nitrito_model <- alinhar_modelo("NO3",  linhas_dia, dia_mod)
+  # Clorofila-a (ug/L). Se o derivado CHLA não estiver na TSR, converte a
+  # biomassa algal ALG1 (mg/L) pela razão ACHLA do cartão ALG STOI
+  # (mg de alga / ug de clorofila-a): CHLA = ALG1 / ACHLA.
+  if ("CHLA" %in% names(dados)) {
+    chla_model  <- alinhar_modelo("CHLA", linhas_dia, dia_mod)
+  } else if ("ALG1" %in% names(dados)) {
+    chla_model  <- alinhar_modelo("ALG1", linhas_dia, dia_mod) /
+      ler_achla(linhas)
+  } else {
+    chla_model  <- rep(NA_real_, length(jday_obs))  # tipos 1 e 2 (CCC OFF)
+  }
+  do_model      <- alinhar_modelo("DO",   linhas_dia, dia_mod)
+  fosfato_model <- alinhar_modelo("PO4",  linhas_dia, dia_mod) #/1000
+
+  # Evaporação diária a partir do volume evaporado acumulado (volev, m3,
+  # negativo). Evaporação do dia d = volev(início do dia d) - volev(início
+  # do dia d+1). Antes havia uma defasagem de um dia nessa conta.
+  jday_flux <- round(as.numeric(dados_flux[[1]]))
+  volev <- as.numeric(dados_flux$volev)
+  evap_model <- (
+    volev[match(jday_obs, jday_flux)] -
+      volev[match(jday_obs + 1, jday_flux)]
+  ) / 10^6
   
 
   
@@ -1308,10 +1363,7 @@ processar_resultados_cequal <- function(
   # ==========================================
   # Cálculo de métricas por variável (ordem definida)
   # ==========================================
- 
-  library(tibble)
-  library(readr)
-  
+
   metricas <- tibble(
     variavel = c("Data Ini","Data fim","Cota", "Temperatura", "Evaporação", "Fosfato", "Oxigênio Dissolvido", "Clorofila-a"),
     
@@ -1580,10 +1632,9 @@ processar_resultados_cequal <- function(
  
           tam=(julian_day_fim-julian_day_ini+1)
         
-          data_ini <- as.Date(julian_day_ini - 1, origin = paste0(ano_simul, "-01-01"))
-          data_fim <- as.Date(julian_day_fim - 1, origin = paste0(ano_simul, "-01-01"))
-          
-          Data <- seq(data_ini, data_fim, by = "day")
+          # Datas dos gráficos a partir do JDAY observado (mesmo eixo das
+          # séries alinhadas do modelo).
+          Data <- as.Date(jday_obs - 1, origin = paste0(ano_simul, "-01-01"))
            n <- length(Data)
            idx <- seq(1, n, by = 30) 
            col_metrica <- switch(objfun,
@@ -1647,24 +1698,14 @@ processar_resultados_cequal <- function(
 
       if (identical(as.integer(tipo), 2L) && !is.null(perfil_temperatura)) {
         graficos_perfil <- plot_perf_temp(perfil_temperatura$df_paired)
-        if (length(graficos_perfil)) {
-          arquivo_figura_perfil <- file.path(
+        salvar_perfis_paginados(
+          graficos_perfil,
+          arquivo_base = file.path(
             diretorio_resultados,
-            paste0("perfis_temperatura_", simul, ".png")
-          )
-          validar_arquivo_para_gravacao(
-            arquivo_figura_perfil,
-            "figura dos perfis de temperatura"
-          )
-          ggplot2::ggsave(
-            filename = arquivo_figura_perfil,
-            plot = patchwork::wrap_plots(graficos_perfil, ncol = 4),
-            width = 16,
-            height = max(6, ceiling(length(graficos_perfil) / 4) * 4),
-            units = "in",
-            dpi = 300
-          )
-        }
+            paste0("perfis_temperatura_", simul)
+          ),
+          descricao = "figura dos perfis de temperatura"
+        )
       }
       
       
@@ -1730,7 +1771,7 @@ processar_resultados_cequal <- function(
      
      plot_safe(Data, chla_obs, chla_model,
                main = "Clorofila-a",
-               ylab = expression("Clorofila-a (mg/L)"),
+               ylab = expression("Clorofila-a (" * mu * "g/L)"),
                valor_metrica  = get_metrica("Clorofila-a"),
                nome_metrica  = col_metrica,
                base_cex = 1.2)
@@ -1739,24 +1780,14 @@ processar_resultados_cequal <- function(
 
      if (!is.null(perfil_oxigenio)) {
        graficos_perfil <- plot_perf_od(perfil_oxigenio$df_paired)
-       if (length(graficos_perfil)) {
-         arquivo_figura_perfil <- file.path(
+       salvar_perfis_paginados(
+         graficos_perfil,
+         arquivo_base = file.path(
            diretorio_resultados,
-           paste0("perfis_oxigenio_dissolvido_", simul, ".png")
-         )
-         validar_arquivo_para_gravacao(
-           arquivo_figura_perfil,
-           "figura dos perfis de oxigênio dissolvido"
-         )
-         ggplot2::ggsave(
-           filename = arquivo_figura_perfil,
-           plot = patchwork::wrap_plots(graficos_perfil, ncol = 4),
-           width = 16,
-           height = max(6, ceiling(length(graficos_perfil) / 4) * 4),
-           units = "in",
-           dpi = 300
-         )
-       }
+           paste0("perfis_oxigenio_dissolvido_", simul)
+         ),
+         descricao = "figura dos perfis de oxigênio dissolvido"
+       )
      }
      
      
@@ -1785,16 +1816,240 @@ processar_resultados_cequal <- function(
 Simula_Quali <- preparar_arquivos_cequal
 Simula_Quali2 <- processar_resultados_cequal
 
+# Escalas: a tela, os arquivos de parâmetros da Simulação e os arquivos de
+# resultado usam SEMPRE a escala real. Internamente, o otimizador (mopsocd)
+# busca alguns parâmetros multiplicados pelos fatores abaixo; os limites reais
+# da tabela são multiplicados antes da otimização e cada solução é dividida de
+# volta antes de gravar o arquivo de controle.
+#   Tipos 1 e 2: WSC ×10
+#   Tipo 2:      EXH2O ×100
+#   Tipo 3:      AG, AR, AE, AM, AS e SOD ×10; AHSP ×100
+fatores_escala_otimizacao <- function(tipo) {
+  switch(
+    as.character(tipo),
+    "1" = c(AFW = 1, BFW = 1, CFW = 1, WSC = 10, SHADE = 1),
+    "2" = c(AFW = 1, BFW = 1, CFW = 1, WSC = 10, SHADE = 1,
+            AX = 1, DX = 1, CBHE = 1, EXH2O = 100, BETA = 1),
+    "3" = c(AG = 10, AR = 10, AE = 10, AM = 10, AS = 10,
+            AHSP = 100, ASAT = 1, SOD = 10),
+    stop("Tipo de simulação inválido: ", tipo, call. = FALSE)
+  )
+}
+
+# Escala real -> escala de busca (usada só nos limites passados ao mopsocd)
+para_escala_busca <- function(x, tipo) {
+  as.numeric(x) * unname(fatores_escala_otimizacao(tipo))
+}
+
+# Escala de busca -> escala real (cada solução avaliada e os resultados salvos)
+converter_parametros_otimizacao <- function(x, tipo) {
+  fatores <- unname(fatores_escala_otimizacao(tipo))
+  x <- as.numeric(x)
+  if (length(x) != length(fatores)) {
+    stop(
+      "Número de parâmetros (", length(x), ") incompatível com o tipo ",
+      tipo, " (", length(fatores), ").",
+      call. = FALSE
+    )
+  }
+  x / fatores
+}
+
+# Parâmetros fixos na otimização ------------------------------------------
+# A tabela de limites da tela tem a caixa "otimizar" (marcada por padrão) e a
+# coluna "fixo" (escala real). Marcado = o parâmetro é otimizado entre lower e
+# upper; desmarcado = fica fixo no valor da coluna "fixo", preenchida com o
+# valor atual do .npt/arquivos-modelo (ler_parametros_modelo) e editável.
+# O mopsocd recebe só os parâmetros livres; antes de cada
+# avaliação o vetor completo é remontado (fixos + solução), na ordem de
+# gerar_limites(), para que Otmiza_Quali e preparar_arquivos_cequal não mudem.
+
+# Garante as colunas "otimizar" (TRUE = entra na otimização; padrão) e
+# "fixo" (valor usado quando otimizar = FALSE; vem do .npt selecionado e pode
+# ser editado) na tabela de limites.
+adicionar_coluna_fixo <- function(tabela) {
+  if (!"otimizar" %in% names(tabela)) tabela$otimizar <- TRUE
+  tabela$otimizar <- !is.na(tabela$otimizar) & as.logical(tabela$otimizar)
+  if (!"fixo" %in% names(tabela)) tabela$fixo <- NA_real_
+  tabela$fixo <- suppressWarnings(as.numeric(tabela$fixo))
+  tabela
+}
+
+# Valores atuais dos parâmetros nos arquivos-modelo (escala real), na ordem
+# de gerar_limites(tipo); NA quando não encontrado. Usados como "valor fixo"
+# dos parâmetros desmarcados na tabela de otimização.
+#   AFW, BFW, CFW: cartão HEAT EXCH do .npt (campos 7-9, 8 colunas)
+#   AX, DX, CBHE:  HYD COEF;  EXH2O, BETA: EX COEF
+#   WSC:   wscR.prn (modelo do wsc.prn), 1º segmento da 1ª data
+#   SHADE: shade.prn da pasta (DynSh do 1º segmento; é o gravado na última
+#          execução dos tipos 1/2, pois não há modelo de sombreamento)
+#   AG, AR, AE, AM, AS, AHSP, ASAT: ALGAL RATE (ALG1);  SOD: S DEMAND (1º segm.)
+ler_parametros_modelo <- function(arquivo_controle, tipo) {
+  nomes <- gerar_limites(tipo)$parametro
+  valores <- stats::setNames(rep(NA_real_, length(nomes)), nomes)
+  if (is.null(arquivo_controle) || !length(arquivo_controle) ||
+      !nzchar(arquivo_controle) || !file.exists(arquivo_controle)) {
+    return(valores)
+  }
+  dir <- dirname(arquivo_controle)
+  num <- function(x) suppressWarnings(as.numeric(x))
+  linha_apos <- function(linhas, cartao) {
+    i <- grep(paste0("^", cartao), linhas)[1]
+    if (is.na(i) || i + 1L > length(linhas)) "" else linhas[i + 1L]
+  }
+  tokens <- function(linha) strsplit(trimws(linha), "\\s+")[[1]]
+  campo_8 <- function(linha, k) num(trimws(substr(linha, 8L * (k - 1L) + 1L, 8L * k)))
+  controle <- tryCatch(readLines(arquivo_controle, warn = FALSE), error = function(e) character())
+  if (!length(controle)) return(valores)
+  definir <- function(nome, valor) {
+    if (nome %in% names(valores) && length(valor) == 1L && is.finite(valor)) {
+      valores[[nome]] <<- valor
+    }
+  }
+
+  if (as.character(tipo) %in% c("1", "2")) {
+    heat <- linha_apos(controle, "HEAT EXCH")
+    definir("AFW", campo_8(heat, 7)); definir("BFW", campo_8(heat, 8)); definir("CFW", campo_8(heat, 9))
+    arq_wsc <- file.path(dir, "wscR.prn")
+    if (file.exists(arq_wsc)) {
+      wsc <- readLines(arq_wsc, warn = FALSE)
+      if (length(wsc) >= 4L) definir("WSC", campo_8(wsc[4], 2))
+    }
+    arq_shade <- file.path(dir, "shade.prn")
+    if (file.exists(arq_shade)) {
+      sh <- readLines(arq_shade, warn = FALSE)
+      dados <- sh[grepl("^\\s*[0-9]+\\s+[0-9.]+", sh)]
+      if (length(dados)) definir("SHADE", num(tokens(dados[1])[2]))
+    }
+    hyd <- tokens(linha_apos(controle, "HYD COEF"))
+    definir("AX", num(hyd[3])); definir("DX", num(hyd[4])); definir("CBHE", num(hyd[5]))
+    exc <- tokens(linha_apos(controle, "EX COEF"))
+    definir("EXH2O", num(exc[3])); definir("BETA", num(exc[6]))
+  } else if (as.character(tipo) == "3") {
+    alg <- tokens(linha_apos(controle, "ALGAL RATE"))
+    for (k in seq_along(c("AG", "AR", "AE", "AM", "AS", "AHSP"))) {
+      definir(c("AG", "AR", "AE", "AM", "AS", "AHSP")[k], num(alg[k + 1L]))
+    }
+    definir("ASAT", num(alg[10]))
+    definir("SOD", campo_8(linha_apos(controle, "S DEMAND"), 2))
+  }
+  valores
+}
+
+# Prepara a otimização a partir da tabela (escala real). Devolve os índices
+# livres, os limites dos livres e o vetor-base completo na escala de busca
+# (fixos com o valor escolhido; livres com o limite inferior, só como
+# preenchimento, pois são substituídos pela solução do otimizador).
+preparar_parametros_otimizacao <- function(tabela, tipo) {
+  tabela <- adicionar_coluna_fixo(tabela)
+  livres <- which(tabela$otimizar)
+  base_real <- ifelse(tabela$otimizar, tabela$lower, tabela$fixo)
+  lower_busca <- para_escala_busca(tabela$lower, tipo)
+  upper_busca <- para_escala_busca(tabela$upper, tipo)
+  list(
+    livres = livres,
+    nomes = as.character(tabela$parametro),
+    nomes_livres = as.character(tabela$parametro[livres]),
+    fixos = stats::setNames(tabela$fixo[!tabela$otimizar],
+                            tabela$parametro[!tabela$otimizar]),
+    base_busca = para_escala_busca(base_real, tipo),
+    lower = lower_busca[livres],
+    upper = upper_busca[livres]
+  )
+}
+
+# Solução do otimizador (só livres, escala de busca) -> vetor completo
+# (escala de busca), na ordem da tabela.
+montar_parametros_completos <- function(x_livres, plano) {
+  x_livres <- as.numeric(x_livres)
+  if (length(x_livres) != length(plano$livres)) {
+    stop(
+      "A solução tem ", length(x_livres), " valores, mas há ",
+      length(plano$livres), " parâmetros livres.",
+      call. = FALSE
+    )
+  }
+  completo <- plano$base_busca
+  completo[plano$livres] <- x_livres
+  completo
+}
+
+# Matriz de soluções do mopsocd (só livres) -> matriz completa na escala
+# real, com uma linha por solução e uma coluna por parâmetro da tabela.
+expandir_solucoes_otimizacao <- function(paramvalues, plano, tipo) {
+  n_livres <- length(plano$livres)
+  if (is.null(dim(paramvalues))) {
+    # Vetor: uma solução com vários livres, ou várias soluções com um livre.
+    paramvalues <- if (n_livres == 1L) {
+      matrix(paramvalues, ncol = 1L)
+    } else {
+      matrix(paramvalues, nrow = 1L)
+    }
+  }
+  paramvalues <- as.matrix(paramvalues)
+  completa <- t(apply(paramvalues, 1, function(linha) {
+    converter_parametros_otimizacao(montar_parametros_completos(linha, plano), tipo)
+  }))
+  if (length(plano$nomes) == 1L) completa <- t(completa)
+  colnames(completa) <- plano$nomes
+  completa
+}
+
+# Problemas na tabela (escala real) antes de otimizar; vetor vazio = ok.
+validar_tabela_otimizacao <- function(tabela) {
+  tabela <- adicionar_coluna_fixo(tabela)
+  livres <- tabela$otimizar
+  problemas <- character()
+  if (!any(livres)) {
+    problemas <- c(problemas,
+                   "Todos os parâmetros estão desmarcados: marque pelo menos um para otimizar.")
+  }
+  sem_valor <- !livres & !is.finite(tabela$fixo)
+  if (any(sem_valor)) {
+    problemas <- c(problemas, paste(
+      "Parâmetros desmarcados sem valor fixo (não encontrado no .npt; digite o valor):",
+      paste(tabela$parametro[sem_valor], collapse = ", ")
+    ))
+  }
+  invertidos <- livres & tabela$lower >= tabela$upper
+  if (any(invertidos)) {
+    problemas <- c(problemas, paste(
+      "Limite Inferior maior ou igual ao Limite Superior:",
+      paste(tabela$parametro[invertidos], collapse = ", ")
+    ))
+  }
+  negativos <- tabela$lower < 0 | tabela$upper < 0 | (!livres & tabela$fixo < 0)
+  if (any(negativos, na.rm = TRUE)) {
+    problemas <- c(problemas, paste(
+      "Valores negativos não são permitidos:",
+      paste(tabela$parametro[which(negativos)], collapse = ", ")
+    ))
+  }
+  problemas
+}
+
+# Fixos fora dos limites da tabela (apenas aviso; o valor é usado como está).
+fixos_fora_dos_limites <- function(tabela) {
+  tabela <- adicionar_coluna_fixo(tabela)
+  fora <- !tabela$otimizar & is.finite(tabela$fixo) &
+    (tabela$fixo < tabela$lower | tabela$fixo > tabela$upper)
+  as.character(tabela$parametro[fora])
+}
+
 Otmiza_Quali <- function(x, contexto, diretorio_cequal, varsobj, objfun, windows=FALSE){
+  x <- converter_parametros_otimizacao(x, contexto$configuracao$tipo)
   penalizar_execucao <- function(motivo) {
     cat(
       "Execução penalizada:",
       motivo,
       "| Parâmetros:",
-      paste(round(x, 2), collapse = ", "),
+      paste(round(x, 4), collapse = ", "),
       "\n"
     )
-    rep(10^6, length(varsobj))
+    # A situação segue como atributo para o registro da otimização
+    # (registro_otimizacao.R); o mopsocd recebe só os números.
+    structure(rep(10^6, length(varsobj)),
+              situacao = paste("penalizada:", motivo))
   }
 
   if (any(c("TEMPPERFIL", "DOPERFIL") %in% varsobj)) {
@@ -1830,14 +2085,11 @@ Otmiza_Quali <- function(x, contexto, diretorio_cequal, varsobj, objfun, windows
     paste0("\"", file.path(app_dir, "bin", "w2_3.7_64.exe"), "\"")
   )
   gravar_linhas_seguro(bat_run, arq_exe2, descricao = "script de execução")
-  
-  preproc <- 0
-  if (preproc == 1) {
-    shell(shQuote(arq_exe1), wait = TRUE)
-    preproc <- 0
-  }
-  
-  execucao_cequal <- executar_cequal_bat(arq_exe2)
+
+  execucao_cequal <- executar_cequal_w2(
+    file.path(app_dir, "bin", "w2_3.7_64.exe"), diretorio_cequal,
+    bat = arq_exe2, em_otimizacao = TRUE
+  )
   if (execucao_cequal$codigo != 0L) {
     return(penalizar_execucao(paste(execucao_cequal$saida, collapse = " ")))
   }
@@ -1867,18 +2119,12 @@ Otmiza_Quali <- function(x, contexto, diretorio_cequal, varsobj, objfun, windows
   
   }else{
 
-    if (nrow(contexto$monitoramento) <= 1) {
-      
-      showModal(modalDialog(
-        title = "Dados insuficientes",
-        "A janela de dados selecionada possui apenas uma observação.",
-        easyClose = TRUE,
-        footer = modalButton("OK")
-      ))
-      
-      return(NULL)
+    # A tela já impede iniciar a otimização com menos de duas campanhas; aqui
+    # só se garante que o mopsocd receba um vetor (e não NULL).
+    if (is.null(contexto$monitoramento) || nrow(contexto$monitoramento) < 2L) {
+      return(penalizar_execucao("menos de duas campanhas: nenhuma janela"))
     }
-      
+
     erro_janela <- vector("list", nrow(contexto$monitoramento))
 
     for (sim_j in 1:(nrow(contexto$monitoramento)-1)){
@@ -1913,14 +2159,11 @@ Otmiza_Quali <- function(x, contexto, diretorio_cequal, varsobj, objfun, windows
         paste0("\"", file.path(app_dir, "bin", "w2_3.7_64.exe"), "\"")
       )
       gravar_linhas_seguro(bat_run, arq_exe2, descricao = "script de execução")
-      
-      preproc <- 0
-      if (preproc == 1) {
-        shell(shQuote(arq_exe1), wait = TRUE)
-        preproc <- 0
-      }
-      
-      execucao_cequal <- executar_cequal_bat(arq_exe2)
+
+      execucao_cequal <- executar_cequal_w2(
+        file.path(app_dir, "bin", "w2_3.7_64.exe"), diretorio_cequal,
+        bat = arq_exe2, em_otimizacao = TRUE
+      )
       if (execucao_cequal$codigo != 0L) {
         return(penalizar_execucao(paste(
           "janela", sim_j,
@@ -2004,15 +2247,19 @@ Otmiza_Quali <- function(x, contexto, diretorio_cequal, varsobj, objfun, windows
   
   # Mantém a penalidade positiva após converter NSE, KGE e skill (métricas de
   # maximização) para o problema de minimização.
-  FO[!is.finite(FO)] <- 10^6
-  
+  metrica_invalida <- !is.finite(FO)
+  FO[metrica_invalida] <- 10^6
+
   cat(
-    "Variáveis:", paste(round(x, 2), collapse = ", "),
+    "Variáveis:", paste(round(x, 4), collapse = ", "),
     "| Função objetivo:", paste(round(FO, 4), collapse = ", "),
     "\n"
   )
-  
-  return(as.numeric(FO))
+
+  return(structure(
+    as.numeric(FO),
+    situacao = if (any(metrica_invalida)) "penalizada: métrica NA ou infinita" else "valida"
+  ))
 }
 
 
@@ -2137,13 +2384,48 @@ carregar_dados_simulacao <- function(diretorio_cequal,dados_sim) {
   )
 
   
-  dados_obs <- dados_obs[floor(julian_day_ini):julian_day_fim, ]
+  # Seleciona o período pelo valor da coluna JDAY (e não pela posição da
+  # linha). Se a planilha não tiver a coluna JDAY, mantém o comportamento
+  # anterior (linha n = JDAY n).
+  if ("JDAY" %in% names(dados_obs)) {
+    jday_planilha <- suppressWarnings(as.numeric(dados_obs$JDAY))
+    dados_obs <- dados_obs[
+      !is.na(jday_planilha) &
+        jday_planilha >= floor(julian_day_ini) &
+        jday_planilha <= julian_day_fim,
+      ,
+      drop = FALSE
+    ]
+    dados_obs <- dados_obs[order(as.numeric(dados_obs$JDAY)), , drop = FALSE]
+    jday_obs <- as.numeric(dados_obs$JDAY)
+  } else {
+    warning("A planilha observada não tem coluna JDAY; usando a posição das linhas.")
+    dados_obs <- dados_obs[floor(julian_day_ini):julian_day_fim, ]
+    jday_obs <- seq(floor(julian_day_ini), length.out = nrow(dados_obs))
+  }
 
-  
+  if (nrow(dados_obs) == 0L) {
+    stop(
+      "A planilha de dados observados não possui linhas entre os JDAY ",
+      floor(julian_day_ini), " e ", julian_day_fim, ".",
+      call. = FALSE
+    )
+  }
+
+
+  # Campanhas (datas com temperatura observada) que definem as janelas. Leva
+  # também fósforo (coluna 8), clorofila (12) e OD (13) da campanha, usados
+  # como condição inicial das janelas do Tipo 3 (criar_contexto_janela).
   .extract_obs_df <- function(dados_obs) {
+    num <- function(x) suppressWarnings(as.numeric(x))
     df <- dados_obs %>%
+      mutate(
+        PO4_obs  = num(dados_obs[[8]]),
+        CHLA_obs = num(dados_obs[[12]]),
+        DO_obs   = num(dados_obs[[13]])
+      ) %>%
       filter(`TempAgua(C)` != -999) %>%
-      select(JDAY, Cota, `TempAgua(C)`)
+      select(JDAY, Cota, `TempAgua(C)`, PO4_obs, CHLA_obs, DO_obs)
     return(df)
   }
 
@@ -2172,6 +2454,7 @@ carregar_dados_simulacao <- function(diretorio_cequal,dados_sim) {
     res = res,
     seg = seg,
     nsegmentos = nsegmentos,
+    jday_obs = jday_obs,
     cota_obs = cota_obs,
     temp_obs = temp_obs,
     evap_obs = evap_obs,
@@ -2267,22 +2550,78 @@ localiza_bloco <- function(linhas, bloco) {
   return(valores)
 }
 
+# Leitura única do arquivo de parâmetros (.csv, .txt ou .prn), usada tanto na
+# validação da tela quanto na execução. Aceita separador ";", tab, "," ou
+# espaços, e vírgula decimal quando o separador for ";" ou espaço/tab.
+# A primeira linha deve ser o cabeçalho. Interrompe com erro se algum valor
+# não for numérico, para nunca gravar "NA" no arquivo de controle.
 ler_parametros <- function(path) {
-  # tenta com ;
-  param <- tryCatch(
-    read.csv(path, header = TRUE, sep = ";", stringsAsFactors = FALSE),
-    error = function(e) NULL
+  linhas <- ler_linhas_seguro(
+    path,
+    warn = FALSE,
+    encoding = "UTF-8",
+    descricao = "arquivo de parametros"
   )
-  
-  # se só veio 1 coluna, tenta com ,
-  if (!is.null(param) && ncol(param) == 1) {
-    param <- tryCatch(
-      read.csv(path, header = TRUE, sep = ",", stringsAsFactors = FALSE),
-      error = function(e) stop("Erro ao ler arquivo de parâmetros: ", e$message)
+  # remove BOM (arquivos salvos pelo Excel como "CSV UTF-8")
+  linhas[1] <- sub("^﻿", "", linhas[1])
+  linhas[1] <- sub("^ï»¿", "", linhas[1])
+  linhas <- linhas[nzchar(trimws(linhas))]
+
+  if (length(linhas) < 2L) {
+    stop(
+      "O arquivo de parâmetros deve ter uma linha de cabeçalho e ",
+      "pelo menos uma linha de valores.",
+      call. = FALSE
     )
   }
-  
-  return(param)
+
+  cabecalho <- linhas[1]
+  separador <- if (grepl(";", cabecalho, fixed = TRUE)) {
+    ";"
+  } else if (grepl("\t", cabecalho, fixed = TRUE)) {
+    "\t"
+  } else if (grepl(",", cabecalho, fixed = TRUE)) {
+    ","
+  } else {
+    ""  # um ou mais espaços
+  }
+
+  dados_linhas <- linhas[-1]
+  decimal <- if (separador != "," &&
+                 any(grepl("[0-9],[0-9]", dados_linhas))) "," else "."
+
+  param <- utils::read.table(
+    text = linhas,
+    header = TRUE,
+    sep = separador,
+    dec = decimal,
+    stringsAsFactors = FALSE,
+    check.names = FALSE,
+    strip.white = TRUE,
+    comment.char = "",
+    quote = "\"'"
+  )
+
+  for (coluna in names(param)) {
+    valores <- param[[coluna]]
+    if (!is.numeric(valores)) {
+      valores <- suppressWarnings(as.numeric(
+        gsub(",", ".", trimws(as.character(valores)), fixed = TRUE)
+      ))
+    }
+    if (any(is.na(valores))) {
+      linhas_na <- which(is.na(valores))
+      stop(
+        "O arquivo de parâmetros possui valor vazio ou não numérico na coluna '",
+        coluna, "' (linha(s) de dados: ",
+        paste(utils::head(linhas_na, 10), collapse = ", "), ").",
+        call. = FALSE
+      )
+    }
+    param[[coluna]] <- valores
+  }
+
+  param
 }
 
 
@@ -2483,9 +2822,7 @@ gerar_graficos_rmse <- function(
           plot.title = ggplot2::element_text(hjust = 0.5, face = "bold"),
           axis.text.x = ggplot2::element_text(angle = 45, hjust = 1)
         )
-      
-      print(p)
-      
+
       # caminho de saída
       caminho_saida <- file.path(
         diretorio_resultados,
@@ -2578,9 +2915,7 @@ gerar_graficos_rmse <- function(
         plot.title = element_text(hjust = 0.5, face = "bold"),
         legend.position = "none"
       )
-    
-    print(p_box)
-    
+
     # Caminho de saída
     caminho_box <- file.path(
       diretorio_resultados,
@@ -2608,12 +2943,41 @@ gerar_graficos_rmse <- function(
 
 
 gerar_limites <- function(tipo){
-  
+  # Limites na ESCALA REAL (os mesmos mostrados e editados na tabela da tela).
+  # A conversão para a escala de busca do otimizador é feita em
+  # para_escala_busca(). Os limites deixam os valores padrão do CE-QUAL-W2 e os
+  # valores usuais da literatura no interior da faixa, e não nas bordas.
+  # Exceção: WSC vai até 1,0 (padrão na borda). O manual do CE-QUAL-W2 (v4.1,
+  # cap. 3, calibração de temperatura) cita 0,5-0,9 para terreno montanhoso ou
+  # com vegetação densa e 1,0 para terreno aberto; acima de 1,0 só em "muito
+  # poucos casos", por canalização do vento em margens íngremes. Na otimização
+  # do EDQ, WSC > 1 concentrou as rodadas que secaram o braço 2.
+  #
+  # Parâmetro  Escala real      Referência (padrão / literatura)
+  # AFW        0 - 20           9,2
+  # BFW        0 - 10           0,46 (calibrações do EDQ: 5,9 a 8,8)
+  # CFW        0 - 4            2,0 (Shasta calibrou 2,05)
+  # WSC        0,3 - 1,0        1,0 (0,5-0,9 abrigado; 1,0 terreno aberto)
+  # SHADE      0 - 1            fração
+  # AX         0 - 5 m2/s       1,0
+  # DX         0 - 5 m2/s       1,0
+  # CBHE       0 - 2            0,30 (0,879 em calibração do USGS)
+  # EXH2O      0,10 - 1,0 m-1   0,45 (0,21 em calibração do USGS)
+  # BETA       0 - 1            0,45
+  # AG         0 - 5 /d         2,0 (0,8 a 3,09 na literatura)
+  # AR         0 - 0,2 /d       0,04 (0,03 a 0,06)
+  # AE         0 - 0,2 /d       0,04 (0,04 a 0,06)
+  # AM         0 - 0,6 /d       0,1 (0,005 a 0,41)
+  # AS         0 - 1,2 m/d      0,1 (0,005 a 0,80)
+  # AHSP       0 - 0,1 mg/L     0,003 (0,001 a 0,03)
+  # ASAT       10 - 150 W/m2    20 a 100
+  # SOD        0,1 - 3 g/m2/d   1,0 (template)
+
   if(tipo == "1"){
     data.frame(
       parametro = c("AFW","BFW","CFW","WSC","SHADE"),
-      lower = c(1, 1, 0, 5, 0),
-      upper = c(20, 20, 3, 10, 1)
+      lower = c( 0,  0, 0, 0.3, 0),
+      upper = c(20, 10, 4, 1.0, 1)
     )
   }
   
@@ -2621,20 +2985,16 @@ gerar_limites <- function(tipo){
     data.frame(
       parametro = c("AFW","BFW","CFW","WSC","SHADE",
                     "AX","DX","CBHE","EXH2O","BETA"),
-      lower = c(1,1,0,5,0,0,0,0,25,0),
-      upper = c(10,10,2,10,1,1,1,1,100,1)
+      lower = c( 0,  0, 0, 0.3, 0, 0, 0, 0, 0.10, 0),
+      upper = c(20, 10, 4, 1.0, 1, 5, 5, 2, 1.00, 1)
     )
   }
   
   else if(tipo == "3"){
     data.frame(
       parametro = c("AG","AR","AE","AM","AS","AHSP","ASAT","SOD"),
-      # lower = c(0,0,0,0,0,0,0,50),
-      # upper = c(4,2,1,1,1,1,1,100)
-      # 
-      lower = c(0, 0, 0, 0, 0, 0, 20, 2),
-      upper = c(25, 1, 1, 1, 1, 5, 100, 15)   #Os parametros estao multiplicados por 10 e 100 por conta da limitação do modelo
-      
+      lower = c(0, 0,   0,   0,   0,   0,    10, 0.1),
+      upper = c(5, 0.2, 0.2, 0.6, 1.2, 0.1, 150, 3)
     )
   }
 }
@@ -2770,15 +3130,15 @@ preparar_cenario_afluencia_cequal <- function(
     arquivo_controle_base = arquivo_controle_base
   )
 
-  # faltantes <- preview$faltantes[!is.na(preview$faltantes) & nzchar(preview$faltantes)]
-  # if (length(faltantes) > 0) {
-  #   stop(
-  #     paste0(
-  #       "Os seguintes arquivos do cenário não foram encontrados na pasta selecionada:\n",
-  #       paste(faltantes, collapse = "\n")
-  #     )
-  #   )
-  # }
+  faltantes <- preview$faltantes[!is.na(preview$faltantes) & nzchar(preview$faltantes)]
+  if (length(faltantes) > 0) {
+    stop(
+      paste0(
+        "Os seguintes arquivos do cenário não foram encontrados na pasta selecionada:\n",
+        paste(faltantes, collapse = "\n")
+      )
+    )
+  }
 
   arquivo_controle_R <- file.path(
     diretorio_cenario,
@@ -2805,8 +3165,16 @@ preparar_cenario_afluencia_cequal <- function(
 
   gravar_linhas_seguro(linhas, arquivo_controle_cenario, sep = "\n")
 
-  arquivos_para_copiar <- list.files(diretorio_cenario, full.names = TRUE, all.files = FALSE, no.. = TRUE)
-  arquivos_para_copiar <- arquivos_para_copiar[file.info(arquivos_para_copiar)$isdir %in% FALSE]
+  # Copia para a pasta base só o que o cenário altera: o w2_con.npt do
+  # cenário e os arquivos QIN/TIN/CIN de cada braço. Antes, todos os arquivos
+  # da pasta do cenário eram copiados, sobrescrevendo sem aviso arquivos da
+  # pasta base com o mesmo nome.
+  arquivos_para_copiar <- unique(c(
+    arquivo_controle_cenario,
+    file.path(diretorio_cenario, c(preview$arquivos$QINFN,
+                                   preview$arquivos$TINFN,
+                                   preview$arquivos$CINFN))
+  ))
 
   copias <- vapply(
     arquivos_para_copiar,
@@ -2880,17 +3248,13 @@ executar_cenario_afluencia_cequal <- function(
     stop(paste("Erro ao executar o pré-processamento do cenário. Código de retorno:", status_pre))
   }
   
-  status_run <- executar_cequal_monitorado(
-    executavel = exe_run,
-    diretorio = diretorio_base,
-    script_monitor = file.path(
-      app_dir,
-      "scripts",
-      "executar_cequal_monitorado.ps1"
-    )
-  )$codigo
-  if (!identical(status_run, 0L)) {
-    stop(paste("Erro ao executar a simulação do cenário. Código de retorno:", status_run))
+  execucao_run <- executar_cequal_w2(exe_run, diretorio_base, bat = arq_exe2)
+  if (!identical(execucao_run$codigo, 0L)) {
+    stop(paste0(
+      "Erro ao executar a simulação do cenário (código ", execucao_run$codigo, "). ",
+      mensagem_falha_cequal(execucao_run$saida), "\n",
+      paste(execucao_run$saida, collapse = "\n")
+    ))
   }
   
   diretorio_resultados <- file.path(diretorio_cenario, paste0("resultados_", scenario_id))
@@ -2910,7 +3274,7 @@ executar_cenario_afluencia_cequal <- function(
   )))
   
   arquivos_resultado <- arquivos_resultado[file.info(arquivos_resultado)$isdir %in% FALSE]
-  print(arquivos_resultado)
+  message("Arquivos de resultado do cenário: ", paste(basename(arquivos_resultado), collapse = ", "))
   if (length(arquivos_resultado) > 0) {
     copias_resultado <- vapply(
       arquivos_resultado,
@@ -3182,7 +3546,7 @@ gerar_figura_cenario_qualidade <- function(diretorio_resultados,ano_simul,nome_s
     Classe_IET = classe_iet,
     stringsAsFactors = FALSE
   )
-  print(resumo)
+  message(paste(utils::capture.output(print(resumo)), collapse = "\n"))
   
   gravar_tabela_segura(
     resumo,
@@ -3193,6 +3557,202 @@ gerar_figura_cenario_qualidade <- function(diretorio_resultados,ano_simul,nome_s
   return(caminho_figura)
 }
 
+
+# ------------------------------------------------------------------
+# Execução do CE-QUAL-W2 (Simulação, Otimização e Cenarização)
+# ------------------------------------------------------------------
+# Limite de inatividade (s) do monitor: tempo máximo sem alteração nos
+# arquivos de saída antes de considerar o W2 travado. Definido na tela
+# (option "flowqual.limite_inatividade"); padrão 300 s.
+limite_inatividade_cequal <- function() {
+  valor <- suppressWarnings(as.integer(getOption("flowqual.limite_inatividade", 300L)))
+  if (length(valor) != 1L || is.na(valor) || valor < 30L) 300L else valor
+}
+
+# Último JDAY gravado num arquivo de saída do W2 (FLOWBAL.OPT em CSV ou TSR
+# em colunas): primeiro campo da última linha não vazia.
+ultimo_jday_saida <- function(arquivo) {
+  linhas <- tryCatch(readLines(arquivo, warn = FALSE), error = function(e) character())
+  linhas <- linhas[nzchar(trimws(linhas))]
+  if (!length(linhas)) return(NA_real_)
+  campo <- sub("^\\s*([^,[:space:]]+).*$", "\\1", linhas[length(linhas)])
+  suppressWarnings(as.numeric(campo))
+}
+
+# Confere se a simulação chegou ao TMEND do w2_con.npt da pasta. O W2 só grava
+# parte das saídas ao ser interrompido (erro, janela fechada), então TSR e
+# FLOWBAL curtos indicam uma rodada incompleta.
+verificar_simulacao_completa <- function(diretorio, inicio, tolerancia = 1) {
+  controle <- file.path(diretorio, "w2_con.npt")
+  if (!file.exists(controle)) {
+    return(list(completa = NA, mensagem = "CHECAGEM_TMEND_NAO_FEITA (w2_con.npt ausente)"))
+  }
+  linhas <- readLines(controle, warn = FALSE)
+  i <- grep("^TIME CON", linhas)[1]
+  tmend <- if (is.na(i)) NA_real_ else
+    suppressWarnings(as.numeric(strsplit(trimws(linhas[i + 1L]), "\\s+")[[1]][2]))
+  if (!is.finite(tmend)) {
+    return(list(completa = NA, mensagem = "CHECAGEM_TMEND_NAO_FEITA (TMEND ilegível)"))
+  }
+  arquivos <- list.files(diretorio, pattern = "^(FLOWBAL\\.OPT|tsr_.*\\.OPT)$",
+                         full.names = TRUE, ignore.case = TRUE)
+  arquivos <- arquivos[file.info(arquivos)$mtime >= (inicio - 2)]
+  if (!length(arquivos)) {
+    return(list(completa = FALSE, mensagem = "SIMULACAO_INCOMPLETA sem saídas novas"))
+  }
+  ultimos <- vapply(arquivos, ultimo_jday_saida, numeric(1))
+  completa <- all(is.finite(ultimos) & ultimos >= tmend - tolerancia)
+  detalhe <- paste0(basename(arquivos), "=", round(ultimos, 3), collapse = " ")
+  list(
+    completa = completa,
+    mensagem = paste0(
+      if (completa) "SIMULACAO_COMPLETA" else "SIMULACAO_INCOMPLETA",
+      " TMEND=", tmend, " ultimo JDAY: ", detalhe
+    )
+  )
+}
+
+# Erro de volume registrado pelo W2 no w2.wrn ("Computational warning ...
+# volume error = x m^3"). O W2 pode continuar rodando depois de um erro grande
+# (ex.: superfície abaixo da camada, SZ negativo) e terminar "normalmente" com
+# um balanço de água errado. Limite padrão: 1 hm³ (option
+# "flowqual.limite_erro_volume", em m³). Avisos pequenos (centenas de m³ a
+# dezenas de milhares) são comuns e não invalidam a rodada.
+limite_erro_volume_cequal <- function() {
+  valor <- suppressWarnings(as.numeric(getOption("flowqual.limite_erro_volume", 1e6)))
+  if (length(valor) != 1L || !is.finite(valor) || valor <= 0) 1e6 else valor
+}
+
+verificar_erro_volume <- function(diretorio, inicio, limite = limite_erro_volume_cequal()) {
+  arquivo <- file.path(diretorio, "w2.wrn")
+  if (!file.exists(arquivo) || file.info(arquivo)$mtime < (inicio - 2)) {
+    return(list(erro = FALSE, mensagem = NULL))
+  }
+  linhas <- tryCatch(readLines(arquivo, warn = FALSE), error = function(e) character())
+  i_vol <- grep("volume error", linhas, ignore.case = TRUE)
+  if (!length(i_vol)) return(list(erro = FALSE, mensagem = NULL))
+  valores <- suppressWarnings(as.numeric(sub(".*=\\s*([-+0-9.Ee]+).*", "\\1", linhas[i_vol])))
+  i_dia <- grep("Computational warning at Julian day", linhas, ignore.case = TRUE)
+  dias <- suppressWarnings(as.numeric(sub(".*=\\s*([-+0-9.Ee]+).*", "\\1", linhas[i_dia])))
+  pior <- which.max(abs(valores))
+  if (!length(pior) || !is.finite(valores[pior])) return(list(erro = FALSE, mensagem = NULL))
+  dia_pior <- if (length(dias) >= pior) dias[pior] else NA_real_
+  texto <- sprintf("%d aviso(s) de erro de volume no w2.wrn; maior = %.3g m3 (JDAY %s)",
+                   length(valores), valores[pior],
+                   if (is.finite(dia_pior)) format(round(dia_pior, 3)) else "?")
+  if (abs(valores[pior]) > limite) {
+    list(erro = TRUE, mensagem = paste0("ERRO_DE_VOLUME ", texto,
+                                        sprintf(", acima do limite de %.3g m3", limite)))
+  } else {
+    list(erro = FALSE, mensagem = paste0("AVISO_VOLUME_PEQUENO ", texto))
+  }
+}
+
+# Executa o CE-QUAL-W2 com o monitor (scripts/executar_cequal_monitorado.ps1).
+# Se o monitor não conseguir iniciar o W2 (PowerShell bloqueado, script
+# ausente etc.), volta automaticamente ao modo BAT. Depois de qualquer
+# execução sem erro, confere se a simulação chegou ao TMEND (código 6 se não).
+# Códigos: 0 ok; 2 erro do W2; 3 sem atualização das saídas (nem uso de CPU);
+# 4 tempo máximo; 5 resultados não atualizados; 6 simulação incompleta;
+# 7 erro de volume grande no w2.wrn (só na otimização).
+executar_cequal_w2 <- function(
+    executavel,
+    diretorio,
+    bat = file.path(diretorio, "0_RunW2.Bat"),
+    limite_inatividade = limite_inatividade_cequal(),
+    tempo_maximo = 21600L,
+    em_otimizacao = FALSE,
+    notificar = TRUE
+) {
+  inicio <- Sys.time()
+  modo <- "monitor"
+  execucao <- tryCatch(
+    executar_cequal_monitorado(
+      executavel = executavel,
+      diretorio = diretorio,
+      limite_inatividade = limite_inatividade,
+      tempo_maximo = tempo_maximo,
+      em_otimizacao = em_otimizacao,
+      notificar = FALSE
+    ),
+    error = function(e) list(codigo = 9L, saida = paste("MONITOR_FALHOU:", conditionMessage(e)))
+  )
+
+  if (!any(grepl("PROCESSO_INICIADO", execucao$saida))) {
+    motivo_monitor <- paste(execucao$saida, collapse = " ")
+    if (!file.exists(bat)) {
+      gravar_linhas_seguro(
+        c("@echo off", paste0("cd /d \"", diretorio, "\""), paste0("\"", executavel, "\"")),
+        bat, descricao = "script de execução"
+      )
+    }
+    execucao <- executar_cequal_bat(bat)
+    execucao$saida <- c(paste("MONITOR_INDISPONIVEL, execução pelo modo BAT:", motivo_monitor),
+                        execucao$saida)
+    modo <- "bat"
+  }
+
+  if (execucao$codigo == 0L) {
+    checagem <- verificar_simulacao_completa(diretorio, inicio)
+    execucao$saida <- c(execucao$saida, checagem$mensagem)
+    if (isFALSE(checagem$completa)) execucao$codigo <- 6L
+  }
+
+  # Erro de volume grande: na otimização a rodada é penalizada (código 7);
+  # na Simulação e na Cenarização os resultados seguem para análise, com aviso.
+  erro_volume <- NULL
+  if (execucao$codigo == 0L) {
+    volume <- verificar_erro_volume(diretorio, inicio)
+    if (!is.null(volume$mensagem)) execucao$saida <- c(execucao$saida, volume$mensagem)
+    if (isTRUE(volume$erro)) {
+      if (isTRUE(em_otimizacao)) execucao$codigo <- 7L else erro_volume <- volume$mensagem
+    }
+  }
+
+  gravar_linhas_seguro(
+    c(
+      paste("Data:", format(Sys.time(), "%Y-%m-%d %H:%M:%S")),
+      paste("Modo:", modo, "| Limite de inatividade (s):", limite_inatividade),
+      paste("Duração (s):", round(as.numeric(difftime(Sys.time(), inicio, units = "secs")), 1)),
+      paste("Código final:", execucao$codigo),
+      execucao$saida
+    ),
+    file.path(diretorio, "execucao_cequal.log"),
+    descricao = "log da execução do CE-QUAL-W2"
+  )
+
+  if (isTRUE(notificar)) {
+    if (execucao$codigo != 0L) {
+      notificar_usuario(mensagem_falha_cequal(execucao$saida, em_otimizacao))
+    } else if (!is.null(erro_volume)) {
+      notificar_usuario(
+        paste("Atenção: o CE-QUAL-W2 terminou, mas registrou erro de volume grande",
+              "no w2.wrn (balanço de água comprometido). Confira os resultados.",
+              sub("^ERRO_DE_VOLUME ", "", erro_volume)),
+        tipo = "warning", duracao = 15
+      )
+    } else if (modo == "bat") {
+      notificar_usuario(
+        "Monitor do CE-QUAL-W2 indisponível nesta máquina; execução feita pelo modo BAT.",
+        tipo = "message", duracao = 5
+      )
+    }
+  }
+
+  list(codigo = as.integer(execucao$codigo), saida = execucao$saida, modo = modo)
+}
+
+# Métricas vazias (NA) de uma execução que falhou, no mesmo formato de
+# processar_resultados_cequal()$metricas, com o motivo na coluna "falha".
+metricas_execucao_falha <- function(motivo) {
+  list(metricas = tibble::tibble(
+    variavel = c("Data Ini", "Data fim", "Cota", "Temperatura", "Evaporação",
+                 "Fosfato", "Oxigênio Dissolvido", "Clorofila-a"),
+    RMSE = NA_real_, MAE = NA_real_, Bias = NA_real_, NSE = NA_real_,
+    KGE = NA_real_, Skill_Persistencia = NA_real_,
+    falha = motivo
+  ))
+}
 
 executar_cequal_bat <- function(bat) {
   pasta <- dirname(bat)
@@ -3207,7 +3767,7 @@ executar_cequal_bat <- function(bat) {
   erro <- "^W2Errordump\\.opt$"
   antes <- estado(resultado)
   erro_antes <- estado(erro)
-  partida <- paste("Otimização via BAT:", format(Sys.time()), basename(bat))
+  partida <- paste("Execução via BAT:", format(Sys.time()), basename(bat))
   gravar_linhas_seguro(partida, log)
 
   codigo <- shell(shQuote(bat), wait = TRUE, timeout = 21600L, mustWork = NA)
