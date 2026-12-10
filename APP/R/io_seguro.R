@@ -292,6 +292,59 @@ copiar_arquivo_seguro <- function(origem, destino, sobrescrever = TRUE) {
   TRUE
 }
 
+# Aviso na tela quando há uma sessão Shiny ativa; fora dela (scripts, testes),
+# apenas escreve a mensagem no console.
+notificar_usuario <- function(mensagem, tipo = "warning", duracao = 10) {
+  sessao <- if (requireNamespace("shiny", quietly = TRUE)) {
+    shiny::getDefaultReactiveDomain()
+  } else {
+    NULL
+  }
+  if (is.null(sessao)) {
+    message(mensagem)
+  } else {
+    try(shiny::showNotification(mensagem, type = tipo, duration = duracao),
+        silent = TRUE)
+  }
+  invisible(NULL)
+}
+
+# Mensagem ao usuário conforme o motivo da falha de uma execução do CE-QUAL-W2.
+mensagem_falha_cequal <- function(saida, em_otimizacao = FALSE) {
+  fim <- if (isTRUE(em_otimizacao)) {
+    "Esta execução receberá a penalidade e a otimização continuará."
+  } else {
+    "Os resultados desta execução foram ignorados."
+  }
+  if (any(grepl("W2_ERRORDUMP_DETECTADO", saida))) {
+    paste("O CE-QUAL-W2 apresentou um erro (W2Errordump.opt).", fim)
+  } else if (any(grepl("ERRO_DE_VOLUME", saida))) {
+    paste(
+      "O CE-QUAL-W2 terminou, mas registrou erro de volume grande no w2.wrn",
+      "(balanço de água comprometido).", fim
+    )
+  } else if (any(grepl("SIMULACAO_INCOMPLETA", saida))) {
+    paste(
+      "O CE-QUAL-W2 terminou antes do dia final (TMEND): a simulação",
+      "foi interrompida ou a janela do modelo foi fechada.", fim
+    )
+  } else if (any(grepl("SAIDAS_SEM_ATUALIZACAO", saida))) {
+    paste(
+      "O CE-QUAL-W2 ficou sem atualizar os arquivos de saída e sem usar CPU",
+      "além do limite de inatividade e foi encerrado automaticamente.", fim
+    )
+  } else if (any(grepl("TEMPO_MAXIMO_EXCEDIDO", saida))) {
+    paste("O CE-QUAL-W2 excedeu o tempo máximo e foi encerrado.", fim)
+  } else if (any(grepl("RESULTADOS_NAO_ATUALIZADOS", saida))) {
+    paste("O CE-QUAL-W2 terminou sem produzir resultados novos.", fim)
+  } else {
+    paste(
+      "Não foi possível concluir esta execução do CE-QUAL-W2",
+      "(detalhes em execucao_cequal.log).", fim
+    )
+  }
+}
+
 executar_cequal_monitorado <- function(
     executavel,
     diretorio,
@@ -299,7 +352,8 @@ executar_cequal_monitorado <- function(
     limite_inatividade = 60L,
     tempo_maximo = 21600L,
     verificar_resultados = TRUE,
-    em_otimizacao = FALSE
+    em_otimizacao = FALSE,
+    notificar = TRUE
 ) {
   if (is.null(script_monitor)) {
     diretorio_app <- get0(
@@ -371,53 +425,8 @@ executar_cequal_monitorado <- function(
     descricao = "log da execução monitorada"
   )
 
-  if (codigo != 0L && requireNamespace("shiny", quietly = TRUE)) {
-    mensagem_usuario <- if (any(grepl("W2_ERRORDUMP_DETECTADO", saida))) {
-      if (isTRUE(em_otimizacao)) {
-        paste(
-          "O CE-QUAL-W2 apresentou um erro e esta execução foi encerrada",
-          "automaticamente. Ela receberá a penalidade e a otimização continuará."
-        )
-      } else {
-        paste(
-          "O CE-QUAL-W2 apresentou um erro e a simulação foi encerrada",
-          "automaticamente. Os resultados desta execução foram ignorados."
-        )
-      }
-    } else if (any(grepl("SAIDAS_SEM_ATUALIZACAO", saida))) {
-      if (isTRUE(em_otimizacao)) {
-        paste(
-          "O CE-QUAL-W2 parou de atualizar os resultados e foi encerrado",
-          "automaticamente. Esta execução receberá a penalidade."
-        )
-      } else {
-        paste(
-          "O CE-QUAL-W2 parou de atualizar os resultados e a simulação",
-          "foi encerrada automaticamente."
-        )
-      }
-    } else if (any(grepl("TEMPO_MAXIMO_EXCEDIDO", saida))) {
-      paste(
-        "Esta execução do CE-QUAL-W2 excedeu o tempo máximo permitido",
-        "e foi encerrada automaticamente."
-      )
-    } else if (any(grepl("RESULTADOS_NAO_ATUALIZADOS", saida))) {
-      paste(
-        "O CE-QUAL-W2 terminou sem produzir resultados novos.",
-        "Os arquivos anteriores não serão utilizados."
-      )
-    } else {
-      paste(
-        "Não foi possível concluir esta execução do CE-QUAL-W2.",
-        "Consulte execucao_cequal_monitorada.log para os detalhes."
-      )
-    }
-
-    shiny::showNotification(
-      mensagem_usuario,
-      type = "warning",
-      duration = 10
-    )
+  if (codigo != 0L && isTRUE(notificar)) {
+    notificar_usuario(mensagem_falha_cequal(saida, em_otimizacao))
   }
 
   list(

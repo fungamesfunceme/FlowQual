@@ -1,6 +1,5 @@
 
 # Carregamento de bibliotecas e scripts auxiliares
-cat("\014")
 
 # ============================================================
 # Dependências e scripts auxiliares
@@ -15,6 +14,7 @@ source(file.path(dir_engenharia_reversa, "api.R"), local = TRUE)
 source(file.path(dir_engenharia_reversa, "cequal_exportacao.R"), local = TRUE)
 source(file.path(dir_engenharia_reversa, "shiny.R"), local = TRUE)
 source(file.path(app_dir, "R", "io_seguro.R"), local = TRUE)
+source(file.path(app_dir, "R", "registro_otimizacao.R"), local = TRUE)
 
 localizar_script_app <- function(nome_arquivo) {
   caminho <- file.path(app_dir, "R", nome_arquivo)
@@ -770,6 +770,16 @@ ui <- fluidPage(
                 value = FALSE
               ),
               tags$small("As janelas são definidas entre datas consecutivas de campanhas. Em média, 90 dias. "),
+              numericInput(
+                "limite_inatividade",
+                "Limite de inatividade do CE-QUAL-W2 (segundos):",
+                value = 300, min = 30, step = 30, width = "320px"
+              ),
+              tags$small(paste(
+                "Se os arquivos de saída ficarem sem alteração por esse tempo, o modelo",
+                "é considerado travado e encerrado. Aumente em máquinas lentas ou quando",
+                "as saídas SNP/CPL/WL estiverem desligadas."
+              )),
               tags$hr(),
               
                  tabsetPanel(
@@ -929,8 +939,12 @@ ui <- fluidPage(
                              div(
                          
                                h5(strong("5: Limites de busca dos parâmetros")),
-                               style = "width:300px;",
-                               DT::DTOutput("tabela_limites")
+                               style = "width:380px;",
+                               DT::DTOutput("tabela_limites"),
+                               tags$small(
+                                 "Desmarcado: o parâmetro fica fixo no 'Valor fixo'",
+                                 "(lido do .npt selecionado; pode ser editado)."
+                               )
                              )
                            
                          ),
@@ -986,14 +1000,18 @@ ui <- fluidPage(
 server <- function(input, output, session) {
   registrar_servidor_engenharia_reversa(input, output, session, app_dir)
 
+  # Limite de inatividade do monitor do CE-QUAL-W2, usado por
+  # executar_cequal_w2() na Simulação, Otimização e Cenarização.
+  observe({
+    valor <- suppressWarnings(as.integer(input$limite_inatividade))
+    options(flowqual.limite_inatividade =
+              if (length(valor) == 1L && !is.na(valor) && valor >= 30L) valor else 300L)
+  })
+
     
   diretorio_cequal_sel <- reactiveVal(NULL)
   arquivo_controle_sel <- reactiveVal(NULL)
-  
-  later::later(function() {
-    removeModal(session = session)
-  }, delay = 2)
-    
+
 
   
   
@@ -1091,7 +1109,10 @@ server <- function(input, output, session) {
 
 
   
-  tanatos <- "\\tanatos.funceme.br/MODQUALIAGUA/7. ACOPLAMENTO"
+  # Pasta de rede (UNC) da FUNCEME. Antes era "\\tanatos...", que no R vira
+  # "\tanatos..." (uma barra só: raiz do disco atual). O atalho só aparece no
+  # seletor quando a pasta está acessível.
+  tanatos <- "//tanatos.funceme.br/MODQUALIAGUA/7. ACOPLAMENTO"
   # EDQ_SWAT= "C:\\Users\\daniel.cid\\OneDrive\\Funceme\\Qualidade_da_agua\\2025_1\\SwatCequal\\Reservatorios\\EdsonQueiroz"
   # #outroc="C:/Users/daniel.cid/OneDrive/Funceme/Qualidade_da_agua/2024_2/EDQ_CEQUAL_2016_2020"
   # EDQ_CEQUAL_2016_2020="C:\\Users\\daniel.cid\\OneDrive\\Funceme\\Qualidade_da_agua\\2025_1\\SwatCequal\\Reservatorios\\EdsonQueiroz\\EDQ_CEQUAL_2016_2020"
@@ -1100,7 +1121,10 @@ server <- function(input, output, session) {
 
   
   #outroc="/Users/danielcid/Library/CloudStorage/OneDrive-Pessoal/Funceme/Qualidade_da_agua/2025_1"
-  volumes <- c("Pasta do app"= app_dir, Home = fs::path_home(), "R Installation" = R.home(), getVolumes()(),"tanatos.funceme.br"=tanatos)#, "EDQ_SWAT" = EDQ_SWAT, "EDQ_CEQUAL_2016_2020" = EDQ_CEQUAL_2016_2020, "JAB_SWAT"=JAB_SWAT,"JAB_CEQUAL_2016_2020" = JAB_CEQUAL_2016_2020)
+  volumes <- c("Pasta do app"= app_dir, Home = fs::path_home(), "R Installation" = R.home(), getVolumes()())#, "EDQ_SWAT" = EDQ_SWAT, "EDQ_CEQUAL_2016_2020" = EDQ_CEQUAL_2016_2020, "JAB_SWAT"=JAB_SWAT,"JAB_CEQUAL_2016_2020" = JAB_CEQUAL_2016_2020)
+  if (isTRUE(tryCatch(dir.exists(tanatos), error = function(e) FALSE))) {
+    volumes <- c(volumes, "tanatos.funceme.br" = tanatos)
+  }
   shinyDirChoose(input, "directory", roots = volumes, session = session, restrictions = system.file(package = "base"), allowDirCreate = FALSE)
 
   
@@ -1383,21 +1407,6 @@ server <- function(input, output, session) {
 
   
   
-  # Renderiza tabela de Parâmetro / Valor
-  output$sim_params <- renderTable({
-   req(input$directory_cequal)
-    # Seleciona só os componentes de length == 1
-    
-    scalar_lst <- lst[vapply(lst, length, integer(1)) == 1]
-    
-    # Monta o data.frame com Parâmetro / Valor
-    data.frame(
-      Parametro = names(scalar_lst),
-      Valor      = unlist(scalar_lst),
-      stringsAsFactors = FALSE,
-      row.names  = NULL
-    )
-  }, rownames = FALSE, striped = TRUE, hover = TRUE)
 
   
   
@@ -1470,50 +1479,25 @@ server <- function(input, output, session) {
      req(input$param_file)
 
      path <- input$param_file$datapath
-     ext  <- tools::file_ext(input$param_file$name)
 
-      guess_sep <- function(path, n = 1) {
-      first_line <- ler_linhas_seguro(
-        path,
-        n = n,
-        descricao = "arquivo de parametros"
-      )
-      counts <- sapply(c(comma = ",", semicolon = ";", tab = "\t", space = " "),
-                       function(d) {
-                         stringr::str_count(first_line, stringr::fixed(d))
-                       })
-      delim <- names(which.max(counts))
-      c(comma = ",", semicolon = ";", tab = "\t", space = " ")[delim]
+    # Mesma função usada na execução (ler_parametros), para que o arquivo
+    # validado aqui seja exatamente o arquivo usado na simulação.
+    df <- tryCatch(
+      ler_parametros(path),
+      error = function(e) {
+        showModal(modalDialog(
+          title = "Arquivo de parâmetros inválido",
+          conditionMessage(e),
+          easyClose = TRUE,
+          footer = modalButton("OK")
+        ))
+        NULL
+      }
+    )
+    if (is.null(df)) {
+      param_ok(FALSE)
+      return(NULL)
     }
-    
-   
-    sep <- tentar_operacao_arquivo_shiny(
-      function() guess_sep(path),
-      caminho = path,
-      verbo = "ler",
-      session = session
-    )
-    if (is.null(sep)) return(NULL)
-    df <- tentar_operacao_arquivo_shiny(
-      function() {
-        switch(
-          ext,
-          csv = read.csv(path, sep = sep, stringsAsFactors = FALSE),
-          prn = fread(path),
-          txt = read.table(
-            path,
-            header = TRUE,
-            sep = sep,
-            stringsAsFactors = FALSE
-          ),
-          stop("Formato não suportado.")
-        )
-      },
-      caminho = path,
-      verbo = "ler",
-      session = session
-    )
-    if (is.null(df)) return(NULL)
     
     
     expected_cols <- switch(as.character(input$tipo_simulacao),
@@ -1637,38 +1621,31 @@ observeEvent(input$update, {
     )
     
     
-    ###Conversão de massa de clorofila (kg) para concentração de alga(g/m3)
-    ACHLA<-0.05
-    CHLA_INug<-dado_swat$CHLA_INkg*1e9
-    ALGA_INgm3<-CHLA_INug*ACHLA/(dado_swat$FLOW_INcms*24*3600*1000)
-    dado_swat$CHLA_INkg<-ALGA_INgm3
+    ### Conversão de cargas (kg/dia) em concentrações (g/m3), por braço.
+    # Vazão zero: repete a última concentração válida do braço
+    # (concentracao_swat). ACHLA (mg de alga / ug de clorofila) vem do cartão
+    # ALG STOI do .npt selecionado na aba CEQUAL, o mesmo usado pelo W2.
+    ACHLA <- tryCatch(
+      ler_achla(ler_linhas_seguro(arquivo_controle_sel(), warn = FALSE,
+                                  descricao = "arquivo de controle")),
+      error = function(e) NA_real_
+    )
+    rch <- dado_swat$RCH
+
+    # Clorofila (kg) -> alga (g/m3): kg * 1e9 ug * ACHLA mg/ug / (m3 * 1000 L)
+    dado_swat$CHLA_INkg <- concentracao_swat(dado_swat$CHLA_INkg, dado_swat$FLOW_INcms, 1e6 * ACHLA, rch)
     names(dado_swat)[names(dado_swat) == "CHLA_INkg"] <- "ALGA_INg/m3"
-    
-    
-    CHLA_OUTug<-dado_swat$CHLA_OUTkg*1e9
-    ALGA_OUTgm3<-CHLA_OUTug*ACHLA/(dado_swat$FLOW_OUTcms*24*3600*1000)
-    dado_swat$CHLA_OUTkg<-ALGA_OUTgm3
+    dado_swat$CHLA_OUTkg <- concentracao_swat(dado_swat$CHLA_OUTkg, dado_swat$FLOW_OUTcms, 1e6 * ACHLA, rch)
     names(dado_swat)[names(dado_swat) == "CHLA_OUTkg"] <- "ALGA_OUTg/m3"
-    
-    
-    ###Conversão de massa de oxigenio dissolvido (kg) para concentração de oxigenio (g/m3)
-    DISOX_INgm3<-dado_swat$DISOX_INkg*1000/(dado_swat$FLOW_INcms*24*3600)
-    dado_swat$DISOX_INkg<-DISOX_INgm3
+
+    # Oxigênio dissolvido e fosfato mineral (kg) -> g/m3
+    dado_swat$DISOX_INkg <- concentracao_swat(dado_swat$DISOX_INkg, dado_swat$FLOW_INcms, 1000, rch)
     names(dado_swat)[names(dado_swat) == "DISOX_INkg"] <- "DISOX_INg/m3"
-     
-    DISOX_OUTgm3<-dado_swat$DISOX_OUTkg*1000/(dado_swat$FLOW_OUTcms*24*3600)
-    dado_swat$DISOX_OUTkg<-DISOX_OUTgm3
+    dado_swat$DISOX_OUTkg <- concentracao_swat(dado_swat$DISOX_OUTkg, dado_swat$FLOW_OUTcms, 1000, rch)
     names(dado_swat)[names(dado_swat) == "DISOX_OUTkg"] <- "DISOX_OUTg/m3"
- 
-    
-    ###Conversão de massa de fOSFATO (kg) para concentração de FOSFATO (g/m3)
-    MINP_INgm3<-dado_swat$MINP_INkg*1000/(dado_swat$FLOW_INcms*24*3600)
-    dado_swat$MINP_INkg<-MINP_INgm3
+    dado_swat$MINP_INkg <- concentracao_swat(dado_swat$MINP_INkg, dado_swat$FLOW_INcms, 1000, rch)
     names(dado_swat)[names(dado_swat) == "MINP_INkg"] <- "MINP_INg/m3"
-    
-    
-    MINP_OUTgm3<-dado_swat$MINP_OUTkg*1000/(dado_swat$FLOW_OUTcms*24*3600)
-    dado_swat$MINP_OUTkg<-MINP_OUTgm3
+    dado_swat$MINP_OUTkg <- concentracao_swat(dado_swat$MINP_OUTkg, dado_swat$FLOW_OUTcms, 1000, rch)
     names(dado_swat)[names(dado_swat) == "MINP_OUTkg"] <- "MINP_OUTg/m3"
     
     
@@ -1698,7 +1675,20 @@ observeEvent(input$update, {
     } else {
       name_var <- input$var
     }
-    
+
+    if (any(grepl("^ALGA_", name_var)) && !is.finite(ACHLA)) {
+      showModal(modalDialog(
+        title = "ACHLA não disponível",
+        paste(
+          "Para converter a clorofila do SWAT em algas é preciso o ACHLA do",
+          "cartão ALG STOI. Selecione o arquivo .npt na aba CEQUAL e tente de novo."
+        ),
+        easyClose = TRUE,
+        footer = modalButton("Fechar")
+      ))
+      return(NULL)
+    }
+
     # --- valida período dentro dos dados ---
     if (input$dateRange[1] < data_i || input$dateRange[2] > data_f) {
       showModal(modalDialog(
@@ -1739,7 +1729,7 @@ observeEvent(input$update, {
     JDAY <- sprintf("%.2f", seq(from = julian.inicio, length.out = tam, by = 1))
     
     var <- as.matrix(var_swat1[, -1])
-    var <- signif(var, digits = 2)
+    var <- matrix(formatar_valor_8(var), nrow = nrow(var))
     dado_entrada <- cbind(JDAY, var)
     
     arquivo_salvo <- tentar_operacao_arquivo_shiny(
@@ -1960,9 +1950,24 @@ observeEvent(input$update, {
     return(NULL)
   }
 
-  
-  
-  
+  # Cartões do .npt que o app altera (BTH FILE, CST ICON com PO4/DO/ALG1 etc.)
+  erro_controle <- tryCatch({
+    validar_cartoes_controle(
+      ler_linhas_seguro(arquivo_controle_sel(), warn = FALSE, descricao = "arquivo de controle"),
+      diretorio_cequal, tipo, arquivo_controle_sel()
+    )
+    NULL
+  }, error = function(e) conditionMessage(e))
+  if (!is.null(erro_controle)) {
+    showModal(modalDialog(
+      title = "Arquivo de controle incompleto",
+      HTML(gsub("\n", "<br>", erro_controle)),
+      easyClose = TRUE,
+      footer = modalButton("OK")
+    ))
+    return(NULL)
+  }
+
   criar_contexto_simulacao(
     diretorio_cequal = diretorio_cequal,
     arquivo_controle = arquivo_controle_sel(),
@@ -1998,11 +2003,17 @@ observeEvent(input$update, {
         #  req(input$param_file)  # garante que o arquivo existe
         path <- input$param_file$datapath
         validate(need(file.exists(path), "Arquivo não encontrado."))
-        param <- tentar_operacao_arquivo_shiny(
-          function() ler_parametros(path),
-          caminho = path,
-          verbo = "ler",
-          session = session
+        param <- tryCatch(
+          ler_parametros(path),
+          error = function(e) {
+            showModal(modalDialog(
+              title = "Arquivo de parâmetros inválido",
+              conditionMessage(e),
+              easyClose = TRUE,
+              footer = modalButton("OK")
+            ))
+            NULL
+          }
         )
         if (is.null(param)) return(NULL)
         
@@ -2069,6 +2080,7 @@ observeEvent(input$update, {
     
       erro_matrix <- matrix(NA, nrow = nrow(param), ncol = nobj)
       erro_list <- vector("list", nrow(param))
+      falhas_execucao <- integer(0)
       
     
     
@@ -2123,11 +2135,16 @@ observeEvent(input$update, {
          preproc <- 0
        }
      
-         shell(shQuote(arq_exe2), wait = TRUE)
-       
-   
+       execucao <- executar_cequal_w2(executavel_cequal, diretorio_cequal, bat = arq_exe2)
+
+       if (execucao$codigo != 0L) {
+         # Não processa os arquivos da pasta (podem ser antigos ou parciais)
+         metricas <- metricas_execucao_falha(paste(execucao$saida, collapse = " | "))
+         falhas_execucao <- c(falhas_execucao, i)
+       } else {
            ##analiso os resultados, salvo figuras, etc
-       metricas<- Simula_Quali2(simul=i,diretorio_cequal=diretorio_cequal, dados_simulacao=dados_simulacao, preproc=preproc, salvar_figura=1,salvar_resultados=1,simul_aleatoria=0 )
+         metricas<- Simula_Quali2(simul=i,diretorio_cequal=diretorio_cequal, dados_simulacao=dados_simulacao, preproc=preproc, salvar_figura=1,salvar_resultados=1,simul_aleatoria=0 )
+       }
 
         erro_list[[i]] <- metricas
      
@@ -2135,9 +2152,7 @@ observeEvent(input$update, {
      }
    
      # Salva a lista de metricas (ajuste o caminho conforme necessário)
-   
-      library(dplyr)
-     
+
       metricas_all <- bind_rows(
        lapply(erro_list, function(x) x$metricas),
        .id = "simulacao"
@@ -2153,11 +2168,23 @@ observeEvent(input$update, {
      
      
      
-     showNotification(
-       ui = "Simulação concluída com sucesso.",
-       type = "message",   # "default", "message", "warning", "error"
-       duration = 5        # tempo (segundos) que o banner fica visível
-     )
+     if (length(falhas_execucao) == 0L) {
+       showNotification(
+         ui = "Simulação concluída com sucesso.",
+         type = "message",   # "default", "message", "warning", "error"
+         duration = 5        # tempo (segundos) que o banner fica visível
+       )
+     } else {
+       showNotification(
+         ui = paste0(
+           "Simulação concluída com falha do CE-QUAL-W2 no(s) conjunto(s) de parâmetros ",
+           paste(falhas_execucao, collapse = ", "),
+           ". As métricas desses conjuntos ficaram NA (motivo na coluna 'falha' de metricas.csv)."
+         ),
+         type = "warning",
+         duration = NULL
+       )
+     }
      
      
      
@@ -2245,20 +2272,25 @@ observeEvent(input$update, {
           preproc <- 0
         }
         
-        shell(shQuote(arq_exe2), wait = TRUE)
+        execucao <- executar_cequal_w2(executavel_cequal, diretorio_cequal, bat = arq_exe2)
 
         identificador_execucao <- paste0(i, "_jan_", sim_j)
 
-        metricas <- Simula_Quali2(
-          simul = identificador_execucao,
-          diretorio_cequal = diretorio_cequal,
-          dados_simulacao = dados_simulacao_janela,
-          preproc = preproc,
-          salvar_figura = 1,
-          salvar_resultados = 1,
-          simul_aleatoria = 0,
-          subpasta_resultados = "Janela"
-        )
+        if (execucao$codigo != 0L) {
+          # Não processa os arquivos da pasta (podem ser antigos ou parciais)
+          metricas <- metricas_execucao_falha(paste(execucao$saida, collapse = " | "))
+        } else {
+          metricas <- Simula_Quali2(
+            simul = identificador_execucao,
+            diretorio_cequal = diretorio_cequal,
+            dados_simulacao = dados_simulacao_janela,
+            preproc = preproc,
+            salvar_figura = 1,
+            salvar_resultados = 1,
+            simul_aleatoria = 0,
+            subpasta_resultados = "Janela"
+          )
+        }
 
         erro_janela[[sim_j]] <- metricas
 
@@ -2584,70 +2616,140 @@ observeEvent(input$update, {
           selected = choices_vars[1]
         )
       })
-   
-   library(DT)
-   
+
+   # Tabela de limites: "otimizar" (caixa, marcada por padrão) e "fixo"
+   # (valor usado quando desmarcado; vem do .npt selecionado e é editável).
+   tabela_limites_inicial <- function(tipo) {
+     tabela <- adicionar_coluna_fixo(gerar_limites(tipo))
+     arquivo <- arquivo_controle_sel()
+     if (!is.null(arquivo)) {
+       tabela$fixo <- unname(ler_parametros_modelo(arquivo, tipo))
+     }
+     tabela
+   }
+
    # inicia com tipo 1
-   limites_reactive <- reactiveVal(gerar_limites("1"))
-   
+   limites_reactive <- reactiveVal(adicionar_coluna_fixo(gerar_limites("1")))
+
    # atualiza quando muda o tipo
    observeEvent(input$tipo, {
-     limites_reactive(gerar_limites(input$tipo))
+     limites_reactive(tabela_limites_inicial(input$tipo))
    })
-   
+
+   # novo .npt: atualiza só os valores fixos (mantém limites e marcações)
+   observeEvent(arquivo_controle_sel(), {
+     req(input$tipo)
+     tabela <- adicionar_coluna_fixo(limites_reactive())
+     valores <- ler_parametros_modelo(arquivo_controle_sel(), input$tipo)
+     if (identical(as.character(tabela$parametro), names(valores))) {
+       tabela$fixo <- unname(valores)
+       limites_reactive(tabela)
+     } else {
+       limites_reactive(tabela_limites_inicial(input$tipo))
+     }
+   }, ignoreNULL = TRUE)
+
    # renderiza tabela
    output$tabela_limites <- DT::renderDT({
-     
-     tabela <- limites_reactive()
-     
-     tabela_exibicao <- setNames(
-       tabela,
-       c("Parâmetro", "Limite Inferior", "Limite Superior")
+
+     tabela <- adicionar_coluna_fixo(limites_reactive())
+     caixas <- sprintf(
+       '<input type="checkbox" class="chk-otimizar" data-linha="%d"%s>',
+       seq_len(nrow(tabela)),
+       ifelse(tabela$otimizar, " checked", "")
      )
-     
+
+     tabela_exibicao <- data.frame(
+       caixas,
+       tabela$parametro,
+       tabela$lower,
+       tabela$upper,
+       # marcado (otimiza): o valor fixo fica oculto, mas guardado, e volta
+       # a aparecer quando a caixa é desmarcada
+       ifelse(tabela$otimizar, NA_real_, tabela$fixo),
+       stringsAsFactors = FALSE
+     )
+     names(tabela_exibicao) <- c(
+       "Otimizar", "Parâmetro", "Inferior", "Superior", "Valor fixo"
+     )
+
      datatable(
        tabela_exibicao,
+       escape = FALSE,
        editable = list(
          target = "cell",
-         disable = list(columns = 0)
+         disable = list(columns = c(0, 1))
        ),
        rownames = FALSE,
        class = "compact",
+       selection = "none",
+       callback = DT::JS(
+         "table.on('change', 'input.chk-otimizar', function() {",
+         "  Shiny.setInputValue('tabela_limites_otimizar',",
+         "    {linha: $(this).data('linha'), marcado: this.checked},",
+         "    {priority: 'event'});",
+         "});"
+       ),
        options = list(
          dom = 't',
          paging = FALSE,
-         autoWidth = FALSE
+         ordering = FALSE,
+         autoWidth = FALSE,
+         columnDefs = list(list(className = "dt-center", targets = 0))
        )
      )
-     
-   })   
-   
-  
-   
-   
-   
-   observeEvent(input$tabela_limites_cell_edit, {
-     
-     info <- input$tabela_limites_cell_edit
-     tabela <- limites_reactive()
-     
-     coluna_real <- info$col + 1
-     
-     # Não permitir editar coluna "Parâmetro"
-     if(coluna_real == 1) return(NULL)
-     
-     # 🔹 Se estiver vazio → vira 0
-     if(info$value == "" || is.null(info$value)){
-       valor <- 0
-     } else {
-       valor <- suppressWarnings(as.numeric(info$value))
-       if(is.na(valor)) valor <- 0
+
+   })
+
+   # caixa "Otimizar": desmarcada = usa o valor fixo
+   observeEvent(input$tabela_limites_otimizar, {
+     info <- input$tabela_limites_otimizar
+     tabela <- adicionar_coluna_fixo(limites_reactive())
+     linha <- as.integer(info$linha)
+     if (is.na(linha) || linha < 1L || linha > nrow(tabela)) return(NULL)
+     tabela$otimizar[linha] <- isTRUE(info$marcado)
+     if (!tabela$otimizar[linha] && !is.finite(tabela$fixo[linha])) {
+       showNotification(
+         paste0(tabela$parametro[linha], ": valor não encontrado no .npt. ",
+                "Digite o valor na coluna 'Valor fixo'."),
+         type = "warning", duration = 8
+       )
      }
-     
-     tabela[info$row, coluna_real] <- valor
-     
      limites_reactive(tabela)
-     
+   })
+
+   observeEvent(input$tabela_limites_cell_edit, {
+
+     info <- input$tabela_limites_cell_edit
+     tabela <- adicionar_coluna_fixo(limites_reactive())
+
+     # colunas exibidas: 0 Otimizar, 1 Parâmetro, 2 Inferior, 3 Superior, 4 Fixo
+     coluna <- switch(as.character(info$col),
+                      "2" = "lower", "3" = "upper", "4" = "fixo", NULL)
+     if (is.null(coluna)) return(NULL)
+
+     texto <- trimws(as.character(info$value))
+     vazio <- !length(texto) || is.na(texto) || !nzchar(texto)
+     # aceita vírgula decimal (ex.: 0,003)
+     valor <- if (vazio) NA_real_ else
+       suppressWarnings(as.numeric(gsub(",", ".", texto, fixed = TRUE)))
+
+     if (coluna == "fixo") {
+       if (!vazio && is.na(valor)) {
+         showNotification(
+           paste0("Valor fixo inválido para ", tabela$parametro[info$row],
+                  ": '", texto, "'."),
+           type = "warning", duration = 8
+         )
+       }
+     } else if (is.na(valor)) {
+       # limites: vazio ou inválido vira 0 (comportamento anterior)
+       valor <- 0
+     }
+
+     tabela[[coluna]][info$row] <- valor
+     limites_reactive(tabela)
+
    })
    
    resultado_otm <- reactiveVal(NULL)
@@ -2681,6 +2783,21 @@ observeEvent(input$update, {
      contexto <- preparar_contexto(input$tipo)
      if (is.null(contexto)) return(NULL)
 
+     if (isTRUE(input$use_windows) &&
+         (is.null(contexto$monitoramento) || nrow(contexto$monitoramento) < 2L)) {
+       showModal(modalDialog(
+         title = "Dados insuficientes para janelas",
+         paste(
+           "A execução por janelas precisa de pelo menos duas campanhas",
+           "(datas com temperatura observada) no período selecionado.",
+           "Amplie o período ou desmarque a execução por janelas."
+         ),
+         easyClose = TRUE,
+         footer = modalButton("OK")
+       ))
+       return(NULL)
+     }
+
      if (any(c("TEMPPERFIL", "DOPERFIL") %in% input$vars_obj)) {
        perfil_observado_ok <- tentar_operacao_arquivo_shiny(
          function() {
@@ -2699,45 +2816,48 @@ observeEvent(input$update, {
      
      
      
-     tabela_final <- limites_reactive()
-     
-     # Verificação 1: lower < upper
-     linhas_invalidas <- which(tabela_final$lower >= tabela_final$upper)
-     
-     if(length(linhas_invalidas) > 0){
-       
-       parametros_errados <- tabela_final$parametro[linhas_invalidas]
-       
+     tabela_final <- adicionar_coluna_fixo(limites_reactive())
+
+     # Verificações: pelo menos um livre, lower < upper nos livres, sem
+     # negativos (limites e valores fixos).
+     problemas_tabela <- validar_tabela_otimizacao(tabela_final)
+     if (length(problemas_tabela) > 0) {
        showModal(modalDialog(
          title = "Erro nos limites",
-         paste(
-           "Os seguintes parâmetros possuem Limite Inferior maior ou igual ao Limite Superior:",
-           paste(parametros_errados, collapse = ", ")
-         ),
+         tags$ul(lapply(problemas_tabela, tags$li)),
          easyClose = TRUE,
          footer = modalButton("Fechar")
        ))
-       
        return(NULL)  # impede continuar
      }
-     
-     # impedir negativos
-     if(any(tabela_final$lower < 0) || any(tabela_final$upper < 0)){
-       
-       showModal(modalDialog(
-         title = "Erro nos limites",
-         "Não são permitidos valores negativos.",
-         easyClose = TRUE,
-         footer = modalButton("Fechar")
-       ))
-       
-       return(NULL)
+
+     fora_limites <- fixos_fora_dos_limites(tabela_final)
+     if (length(fora_limites) > 0) {
+       showNotification(
+         paste(
+           "Valor fixo fora dos limites da tabela (será usado como está):",
+           paste(fora_limites, collapse = ", ")
+         ),
+         type = "warning", duration = 10
+       )
      }
-     
+
      # Se passou na validação, continua
-     lower <- tabela_final$lower
-     upper <- tabela_final$upper
-     nvar  <- nrow(tabela_final)
+     # A tabela está na escala real; o otimizador recebe só os parâmetros
+     # livres, com os limites na escala de busca (ex.: WSC ×10, EXH2O ×100,
+     # AHSP ×100). Os fixos entram em cada avaliação por
+     # montar_parametros_completos().
+     plano_otm <- preparar_parametros_otimizacao(tabela_final, input$tipo)
+     lower <- plano_otm$lower
+     upper <- plano_otm$upper
+     nvar  <- length(plano_otm$livres)
+     if (length(plano_otm$fixos) > 0) {
+       message(
+         "Parâmetros fixos nesta otimização: ",
+         paste(names(plano_otm$fixos), plano_otm$fixos, sep = " = ", collapse = "; "),
+         " | Otimizados: ", paste(plano_otm$nomes_livres, collapse = ", ")
+       )
+     }
      varsobj <- input$vars_obj
      nobj <- length(varsobj)
      
@@ -2750,16 +2870,57 @@ observeEvent(input$update, {
      
    
      
+     # Acompanhamento: pasta otimizacao/<data>_tipo<N> com avaliacoes.csv,
+     # pareto_atual.csv e progresso.png, atualizados a cada avaliação.
+     registro_otm <- tryCatch(
+       criar_registro_otimizacao(
+         diretorio_cequal = contexto$diretorio_cequal,
+         tipo = input$tipo,
+         nomes_param = plano_otm$nomes,
+         nomes_obj = gerar_info_objetivo(input$vars_obj, input$obj_fun)$nomes_obj,
+         popsize = popSize,
+         maxgen = maxiter,
+         configuracao = list(
+           `Arquivo de controle` = basename(arquivo_controle_sel() %||% ""),
+           `Execução por janelas` = isTRUE(input$use_windows),
+           Mutacao = pmutation,
+           `Parâmetros otimizados` = plano_otm$nomes_livres,
+           `Parâmetros fixos` = if (length(plano_otm$fixos))
+             paste(names(plano_otm$fixos), plano_otm$fixos, sep = " = ") else "nenhum",
+           Limites = tabela_final[, c("parametro", "lower", "upper", "otimizar", "fixo")]
+         )
+       ),
+       error = function(e) {
+         message("Acompanhamento desativado: ", conditionMessage(e))
+         NULL
+       }
+     )
+
 ################## CHAMA FUNÇÃO DE OTIMIZAÇÃO
      fitness_wrapper <- function(x){
-       Otmiza_Quali(
-         x,
+       inicio_avaliacao <- Sys.time()
+       completo <- montar_parametros_completos(x, plano_otm)
+       resultado <- Otmiza_Quali(
+         completo,
          contexto = contexto,
          diretorio_cequal = contexto$diretorio_cequal,
          varsobj = input$vars_obj,
          objfun = input$obj_fun,
          windows=input$use_windows
        )
+       if (!is.null(registro_otm)) {
+         tryCatch(
+           registrar_avaliacao(
+             registro_otm,
+             parametros_reais = converter_parametros_otimizacao(completo, input$tipo),
+             fo = resultado,
+             situacao = attr(resultado, "situacao") %||% "valida",
+             duracao_s = as.numeric(difftime(Sys.time(), inicio_avaliacao, units = "secs"))
+           ),
+           error = function(e) message("Acompanhamento: ", conditionMessage(e))
+         )
+       }
+       as.numeric(resultado)
      }
      
      
@@ -2782,9 +2943,8 @@ observeEvent(input$update, {
      # -----------------------------
      # nomes dos parâmetros e objetivos
      # -----------------------------
-     limites <- gerar_limites(input$tipo)
-     nomes_param <- limites$parametro
-     
+     nomes_param <- plano_otm$nomes
+
      info_obj <- gerar_info_objetivo(input$vars_obj, input$obj_fun)
      nomes_obj <- info_obj$nomes_obj
      
@@ -2792,11 +2952,14 @@ observeEvent(input$update, {
      # monta data frames (robusto para vetor ou matriz)
      # -----------------------------
      # -----------------------------
-     if (is.null(dim(OTM$paramvalues))) {
-       df_param <- as.data.frame(matrix(OTM$paramvalues, nrow = 1))
-     } else {
-       df_param <- as.data.frame(OTM$paramvalues)
-     }
+     # Remonta cada solução com os parâmetros fixos e converte da escala de
+     # busca para a escala real (ex.: EXH2O / 100 no tipo 2), para que
+     # parametros_otm.csv tenha todas as colunas e possa ser usado direto na
+     # aba Simulação.
+     matriz_param <- expandir_solucoes_otimizacao(
+       OTM$paramvalues, plano_otm, input$tipo
+     )
+     df_param <- as.data.frame(matriz_param)
      
      # -----------------------------
      # objetivos
@@ -2826,7 +2989,14 @@ observeEvent(input$update, {
 
      
 
-     # salva no reativo
+     # salva no reativo, junto com a configuração usada nesta otimização: o
+     # gráfico de Pareto não deve depender do tipo/objetivos atuais da tela.
+     attr(df_resultados, "config_otm") <- list(
+       tipo = input$tipo,
+       vars_obj = input$vars_obj,
+       obj_fun = input$obj_fun,
+       parametros_fixos = plano_otm$fixos
+     )
      resultado_otm(df_resultados)
     
      arquivo_pareto <- paste0(
@@ -2842,6 +3012,7 @@ observeEvent(input$update, {
        row.names = FALSE
      )
      if (!isTRUE(pareto_salvo)) return(NULL)
+     if (!is.null(registro_otm)) finalizar_registro_otimizacao(registro_otm, df_resultados)
      
      arquivo_parametros_otm <- paste0(
        contexto$diretorio_cequal,
@@ -2872,14 +3043,16 @@ observeEvent(input$update, {
      req(resultado_otm())
      
      df <- resultado_otm()
-     
-     info_obj <- gerar_info_objetivo(input$vars_obj, input$obj_fun)
+     config_otm <- attr(df, "config_otm")
+     req(config_otm)
+
+     info_obj <- gerar_info_objetivo(config_otm$vars_obj, config_otm$obj_fun)
      nomes_obj <- info_obj$nomes_obj
-     
+
      # não faz gráfico se houver menos de 2 objetivos
      req(length(nomes_obj) >= 2)
-     
-     nomes_param <- gerar_limites(input$tipo)$parametro
+
+     nomes_param <- gerar_limites(config_otm$tipo)$parametro
      
      # checagens
      if (!all(nomes_obj %in% colnames(df))) {

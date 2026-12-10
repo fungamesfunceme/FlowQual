@@ -75,6 +75,17 @@ Write-Output "PROCESSO_INICIADO PID=$($processo.Id)"
 $motivo = "PROCESSO_ENCERRADO"
 $codigo = 0
 
+# Progresso pela CPU: o W2 guarda as saídas em memória e grava em blocos, e o
+# Windows pode não atualizar tamanho/data dos arquivos abertos durante minutos.
+# Por isso, além das alterações nos arquivos, conta como progresso o W2 usar
+# pelo menos metade de um núcleo de CPU numa janela de 10 s. Parada numa tela
+# de erro, a interface gráfica consome bem menos que isso.
+$janelaCpuSegundos = 10
+$fracaoCpuMinima = 0.5
+$cpuReferencia = 0.0
+$tempoCpuReferencia = $inicio
+$ultimaFracaoCpu = $null
+
 while (!$processo.HasExited) {
     Start-Sleep -Seconds 1
     $processo.Refresh()
@@ -83,12 +94,23 @@ while (!$processo.HasExited) {
     $agora = Get-Date
     $snapshotAtual = Get-OutputSnapshot
 
-    # A interface gráfica continua consumindo um pouco de CPU mesmo quando
-    # está parada em uma tela de erro. Por isso, somente alterações reais nos
-    # arquivos de saída contam como progresso do modelo.
     if ($snapshotAtual -ne $snapshotAnterior) {
         $ultimaAtividade = $agora
         $snapshotAnterior = $snapshotAtual
+    }
+
+    $decorridoJanela = ($agora - $tempoCpuReferencia).TotalSeconds
+    if ($decorridoJanela -ge $janelaCpuSegundos) {
+        try {
+            $cpuAtual = $processo.TotalProcessorTime.TotalSeconds
+            $fracaoCpu = ($cpuAtual - $cpuReferencia) / $decorridoJanela
+            $ultimaFracaoCpu = $fracaoCpu
+            if ($fracaoCpu -ge $fracaoCpuMinima) { $ultimaAtividade = $agora }
+            $cpuReferencia = $cpuAtual
+        } catch {
+            # Sem acesso ao tempo de CPU: vale só a checagem pelos arquivos.
+        }
+        $tempoCpuReferencia = $agora
     }
 
     if (Test-Path -LiteralPath $arquivoErro -PathType Leaf) {
@@ -116,7 +138,8 @@ while (!$processo.HasExited) {
         break
     }
     if (($agora - $ultimaAtividade).TotalSeconds -ge $LimiteInatividadeSegundos) {
-        $motivo = "SAIDAS_SEM_ATUALIZACAO"
+        $cpuTexto = if ($null -eq $ultimaFracaoCpu) { "indisponivel" } else { [math]::Round($ultimaFracaoCpu, 2) }
+        $motivo = "SAIDAS_SEM_ATUALIZACAO CPU_ULTIMOS_${janelaCpuSegundos}S=$cpuTexto"
         $codigo = 3
         break
     }

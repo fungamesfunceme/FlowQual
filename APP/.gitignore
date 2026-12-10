@@ -2,6 +2,7 @@
 Reservatorios/
 resultados_tipo*/
 Resultados_tipo*/
+otimizacao/
 local-output/
 
 # Bibliotecas e estado local do R
@@ -21,4 +22,12 @@ Rplots.pdf
 # Arquivos do sistema operacional
 Thumbs.db
 Desktop.ini
+
+# Revisão local (backups, testes e notas de trabalho)
+_backup_revisao/
+_testes_referencia/
+testes_revisao_etapa*.R
+rodar_testes_etapa1.bat
+resultado_testes_etapa1.txt
+CLAUDE.md
 
