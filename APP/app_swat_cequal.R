@@ -688,7 +688,7 @@ ui <- fluidPage(
                  tags$hr(),
          
                  selectInput("var", label = ("2: Selecione a variável que deseja gerar o arquivo de entrada"), 
-                             choices = list(" " = " ","Vazão Afluente" = "FLOW_INcms", "Vazão Efluente" = "FLOW_OUTcms", "Temperatura" = "WTMPdegc", "PO4 , CHLA, OD - Entrada" = "PO4 , CHLA, OD - Entrada","PO4 , CHLA, OD - Saída" = "PO4 , CHLA, OD - Saída"), 
+                             choices = list(" " = " ","Vazão Afluente" = "FLOW_INcms", "Vazão Efluente" = "FLOW_OUTcms", "Temperatura" = "WTMPdegc", "PO4 , CHLA, OD - Entrada" = "PO4 , CHLA, OD - Entrada","PO4 , CHLA, OD - Saída" = "PO4 , CHLA, OD - Saída", "PO4 , MO, CHLA, OD - Entrada" = "PO4 , MO, CHLA, OD - Entrada", "PO4 , MO, CHLA, OD - Saída" = "PO4 , MO, CHLA, OD - Saída"), 
                              selected = 1),
                  #tags$p(HTML("3: Variável que deseja salvar: ")),
                  verbatimTextOutput("selectvar"),
@@ -1630,6 +1630,12 @@ observeEvent(input$update, {
                                   descricao = "arquivo de controle")),
       error = function(e) NA_real_
     )
+    # ORGP (fração de P na matéria orgânica) vem do cartão OM STOIC do mesmo .npt
+    ORGP <- tryCatch(
+      ler_orgp(ler_linhas_seguro(arquivo_controle_sel(), warn = FALSE,
+                                 descricao = "arquivo de controle")),
+      error = function(e) NA_real_
+    )
     rch <- dado_swat$RCH
 
     # Clorofila (kg) -> alga (g/m3): kg * 1e9 ug * ACHLA mg/ug / (m3 * 1000 L)
@@ -1647,6 +1653,16 @@ observeEvent(input$update, {
     names(dado_swat)[names(dado_swat) == "MINP_INkg"] <- "MINP_INg/m3"
     dado_swat$MINP_OUTkg <- concentracao_swat(dado_swat$MINP_OUTkg, dado_swat$FLOW_OUTcms, 1000, rch)
     names(dado_swat)[names(dado_swat) == "MINP_OUTkg"] <- "MINP_OUTg/m3"
+
+    # Fósforo orgânico (kg) -> matéria orgânica (g/m3): P orgânico em g/m3
+    # dividido por ORGP, metade lábil dissolvida (LDOM) e metade lábil
+    # particulada (LPOM).
+    porg_in <- concentracao_swat(dado_swat$ORGP_INkg, dado_swat$FLOW_INcms, 1000, rch)
+    porg_out <- concentracao_swat(dado_swat$ORGP_OUTkg, dado_swat$FLOW_OUTcms, 1000, rch)
+    dado_swat[["LDOM_INg/m3"]] <- porg_in / ORGP / 2
+    dado_swat[["LPOM_INg/m3"]] <- porg_in / ORGP / 2
+    dado_swat[["LDOM_OUTg/m3"]] <- porg_out / ORGP / 2
+    dado_swat[["LPOM_OUTg/m3"]] <- porg_out / ORGP / 2
     
     
   
@@ -1672,6 +1688,11 @@ observeEvent(input$update, {
       name_var <- c("MINP_INg/m3", "ALGA_INg/m3","DISOX_INg/m3")
     } else if (input$var == "PO4 , CHLA, OD - Saída") {
       name_var <- c("MINP_OUTg/m3", "ALGA_OUTg/m3","DISOX_OUTg/m3")
+    } else if (input$var == "PO4 , MO, CHLA, OD - Entrada") {
+      # ordem das colunas igual à do CIN CON do W2: PO4, LDOM, LPOM, ALG1, DO
+      name_var <- c("MINP_INg/m3", "LDOM_INg/m3", "LPOM_INg/m3", "ALGA_INg/m3", "DISOX_INg/m3")
+    } else if (input$var == "PO4 , MO, CHLA, OD - Saída") {
+      name_var <- c("MINP_OUTg/m3", "LDOM_OUTg/m3", "LPOM_OUTg/m3", "ALGA_OUTg/m3", "DISOX_OUTg/m3")
     } else {
       name_var <- input$var
     }
@@ -1682,6 +1703,19 @@ observeEvent(input$update, {
         paste(
           "Para converter a clorofila do SWAT em algas é preciso o ACHLA do",
           "cartão ALG STOI. Selecione o arquivo .npt na aba CEQUAL e tente de novo."
+        ),
+        easyClose = TRUE,
+        footer = modalButton("Fechar")
+      ))
+      return(NULL)
+    }
+
+    if (any(grepl("^L[DP]OM_", name_var)) && !is.finite(ORGP)) {
+      showModal(modalDialog(
+        title = "ORGP não disponível",
+        paste(
+          "Para converter o fósforo orgânico do SWAT em matéria orgânica é preciso o",
+          "ORGP do cartão OM STOIC. Selecione o arquivo .npt na aba CEQUAL e tente de novo."
         ),
         easyClose = TRUE,
         footer = modalButton("Fechar")
