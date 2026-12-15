@@ -1111,6 +1111,23 @@ ler_achla <- function(controle) {
   achla
 }
 
+# Razão ORGP (fração de fósforo na matéria orgânica) do cartão OM STOIC do
+# arquivo de controle (1º valor após o rótulo "WB 1"). Usada para converter o
+# fósforo orgânico do SWAT (ORGP) em matéria orgânica do W2 (LDOM e LPOM).
+ler_orgp <- function(controle) {
+  idx <- grep("^OM STOIC", controle)
+  if (length(idx) == 0L) {
+    stop("Cartão OM STOIC não encontrado no arquivo de controle; ",
+         "não é possível converter o fósforo orgânico em matéria orgânica.", call. = FALSE)
+  }
+  valores <- strsplit(trimws(substring(controle[idx[1] + 1L], 9)), "\\s+")[[1]]
+  orgp <- suppressWarnings(as.numeric(valores[1]))
+  if (!is.finite(orgp) || orgp <= 0) {
+    stop("ORGP inválido no cartão OM STOIC: '", valores[1], "'.", call. = FALSE)
+  }
+  orgp
+}
+
 processar_resultados_cequal <- function(
     simul,
     diretorio_cequal = NULL,
