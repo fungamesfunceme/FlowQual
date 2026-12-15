@@ -2413,14 +2413,36 @@ carregar_dados_simulacao <- function(diretorio_cequal,dados_sim) {
   }
 
 
+  # Fosfato observado: coluna "Fosfato(mg/L)" (coluna 10 da planilha padrão).
+  # O modelo simula PO4 (fosfato dissolvido); antes era comparado com a
+  # coluna 8 (Fósforo Total), que inclui o fósforo das algas e da matéria
+  # orgânica. Procura pelo nome; se não achar, usa a coluna 10.
+  coluna_fosfato_obs <- function(dados_obs) {
+    nomes <- gsub("[^a-z0-9]", "", tolower(iconv(names(dados_obs), to = "ASCII//TRANSLIT")))
+    nomes[is.na(nomes)] <- ""
+    i <- which(startsWith(nomes, "fosfato"))[1]
+    if (is.na(i)) i <- 10L
+    dados_obs[[i]]
+  }
+
+  # Nitrito-nitrato observado: coluna "Nitrito-Nitrato(mg/L)" (coluna 11 da
+  # planilha padrão). Antes lia a coluna 9 (Nitrogênio total).
+  coluna_nitrito_obs <- function(dados_obs) {
+    nomes <- gsub("[^a-z0-9]", "", tolower(iconv(names(dados_obs), to = "ASCII//TRANSLIT")))
+    nomes[is.na(nomes)] <- ""
+    i <- which(startsWith(nomes, "nitritonitrato"))[1]
+    if (is.na(i)) i <- 11L
+    dados_obs[[i]]
+  }
+
   # Campanhas (datas com temperatura observada) que definem as janelas. Leva
-  # também fósforo (coluna 8), clorofila (12) e OD (13) da campanha, usados
+  # também fosfato (coluna 10), clorofila (12) e OD (13) da campanha, usados
   # como condição inicial das janelas do Tipo 3 (criar_contexto_janela).
   .extract_obs_df <- function(dados_obs) {
     num <- function(x) suppressWarnings(as.numeric(x))
     df <- dados_obs %>%
       mutate(
-        PO4_obs  = num(dados_obs[[8]]),
+        PO4_obs  = num(coluna_fosfato_obs(dados_obs)),
         CHLA_obs = num(dados_obs[[12]]),
         DO_obs   = num(dados_obs[[13]])
       ) %>%
@@ -2435,8 +2457,8 @@ carregar_dados_simulacao <- function(diretorio_cequal,dados_sim) {
   cota_obs     <- dados_obs[[3]]
   temp_obs     <- dados_obs[[6]]
   evap_obs     <- dados_obs[[7]]
-  fosfato_obs  <- dados_obs[[8]]
-  nitrito_obs  <- dados_obs[[9]]
+  fosfato_obs  <- coluna_fosfato_obs(dados_obs)
+  nitrito_obs  <- coluna_nitrito_obs(dados_obs)
   chla_obs     <- dados_obs[[12]]
   do_obs       <- dados_obs[[13]]
 
