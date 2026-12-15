@@ -193,7 +193,8 @@ bloqueados.
 │   ├── W2Pre3.7.exe
 │   └── w2_3.7_64.exe
 └── exemplo/
-    └── w2_conR.npt
+    └── EDQ_2016_2025/        (açude Edson Queiroz, 2016–2025; ver
+                               APP/exemplo/EDQ_2016_2025/README.md)
 ```
 
 ## Arquivos que não devem ser publicados
