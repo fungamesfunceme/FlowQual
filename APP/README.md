@@ -291,8 +291,10 @@ cenário e esses arquivos são copiados para a pasta base.
 │   ├── W2Pre3.7.exe
 │   └── w2_3.7_64.exe
 └── exemplo/
-    └── EDQ_2016_2025/        (açude Edson Queiroz: w2_conR.npt, wscR.prn,
-                               dados_obs_edq.xlsx e demais entradas)
+    └── EDQ_2016_2025/        (açude Edson Queiroz, 2016–2025: entradas do
+                               CE-QUAL-W2, dados observados, cenários de
+                               referência e análise de sensibilidade;
+                               ver exemplo/EDQ_2016_2025/README.md)
 ```
 
 ## Arquivos que não devem ser publicados
